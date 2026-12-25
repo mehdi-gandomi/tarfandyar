@@ -67,4 +67,41 @@ async function sendInstagramReply({ env = process.env, recipientId, item, duplic
   }
 }
 
-module.exports = { allowedSenderIds, isSenderAllowed, replyEnabled, confirmationText, sendInstagramReply };
+/**
+ * تمدید توکن طولانی‌مدت اینستا (مسیر Instagram Login) طبق مستندات رسمی متا:
+ * GET https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=...
+ * شرایط متا: توکن حداقل ۲۴ ساعت عمر داشته باشد و هنوز منقضی نشده باشد؛
+ * توکن تازه ۶۰ روز از لحظهٔ تمدید اعتبار دارد. توکن منقضی قابل تمدید نیست.
+ * توکن تازه فقط در خروجی تابع برمی‌گردد تا اسکریپت آن را در .env بنویسد؛
+ * هرگز چاپ یا لاگ نمی‌شود و در متن خطا هم نمی‌آید.
+ */
+async function refreshInstagramToken({ env = process.env, fetchFn = fetch } = {}) {
+  const token = env.INSTAGRAM_ACCESS_TOKEN;
+  if (!token) return { ok: false, skipped: true, reason: 'no_token' };
+  const base = String(env.INSTAGRAM_GRAPH_BASE_URL || 'https://graph.instagram.com').replace(/\/+$/, '');
+  const url = `${base}/refresh_access_token?grant_type=ig_refresh_token&access_token=${encodeURIComponent(token)}`;
+  try {
+    const res = await fetchFn(url, { method: 'GET' });
+    let data = null;
+    try { data = await res.json(); } catch { /* پاسخ غیر JSON */ }
+    if (!res.ok || !data || !data.access_token) {
+      const msg = data && data.error && data.error.message ? data.error.message : `HTTP ${res.status}`;
+      return { ok: false, error: String(msg).split(token).join('<token>') };
+    }
+    return { ok: true, accessToken: data.access_token, tokenType: data.token_type || 'bearer',
+      expiresIn: typeof data.expires_in === 'number' ? data.expires_in : null };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e).split(token).join('<token>') };
+  }
+}
+
+/** به‌روزرسانی یک کلید در متن فایل .env بدون دست‌زدن به بقیهٔ خط‌ها. */
+function updateEnvText(text, key, value) {
+  const line = `${key}=${value}`;
+  const re = new RegExp(`^\\s*#?\\s*${key}\\s*=.*$`, 'm');
+  if (re.test(text)) return text.replace(re, line);
+  return text.replace(/\s*$/, '\n') + line + '\n';
+}
+
+module.exports = { allowedSenderIds, isSenderAllowed, replyEnabled, confirmationText,
+  sendInstagramReply, refreshInstagramToken, updateEnvText };

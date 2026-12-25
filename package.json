@@ -1,1 +1,17 @@
-{"description":"ترفند‌یار؛ از سیو اینستا تا بلاگ — صندوق ورودی هوشمند ترفندها","engines":{"node":">=18"},"name":"tarfandyar","private":true,"scripts":{"start":"node server.js","test":"node --test"},"type":"commonjs","version":"1.0.0"}
+{
+  "description": "ترفند‌یار؛ از سیو اینستا تا بلاگ — صندوق ورودی هوشمند ترفندها",
+  "engines": {
+    "node": ">=18"
+  },
+  "name": "tarfandyar",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test",
+    "telegram": "node scripts/telegram-poll.js",
+    "telegram:webhook": "node scripts/telegram-webhook.js",
+    "instagram:refresh-token": "node scripts/instagram-refresh-token.js"
+  },
+  "type": "commonjs",
+  "version": "1.0.0"
+}

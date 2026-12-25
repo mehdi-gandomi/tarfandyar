@@ -3,10 +3,12 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { Store } = require('./store');
-const { analyzeOffline, extractLinks, extractHashtags } = require('./analyzer');
+const { extractLinks, extractHashtags } = require('./analyzer');
+const { createAnalyzeAndSave } = require('./analyze-item');
+const { createTelegramHandler, allowedUserIds: telegramAllowedIds } = require('./telegram');
 const { analyzeWithLlm, llmConfigured, llmConfig } = require('./llm');
 const { draftFromItems, draftToMarkdownFile } = require('./blog');
-const { parseTelegramUpdate, parseInstagramWebhook } = require('./webhooks');
+const { parseInstagramWebhook } = require('./webhooks');
 const { allowedSenderIds, isSenderAllowed, replyEnabled, sendInstagramReply } = require('./instagram');
 const { toolStatus, fetchMedia, transcribe } = require('./media');
 
@@ -32,18 +34,8 @@ function createApp(opts = {}) {
   // متن پیام و توکن هرگز لاگ نمی‌شوند؛ این مقدار فقط در /api/status (پشت ADMIN_TOKEN) دیده می‌شود.
   let lastInstagramSenderId = '';
 
-  async function analyzeAndSave(item) {
-    let analysis;
-    try { analysis = await analyzeWithLlm(item, env); }
-    catch (e) {
-      analysis = analyzeOffline(item);
-      analysis.llmError = String(e.message || e);
-    }
-    const patch = { analysis, category: analysis.category, tags: analysis.tags,
-      links: [...new Set([...(item.links || []), ...(analysis.links || [])])] };
-    if (!item.title) patch.title = analysis.title;
-    return store.updateItem(item.id, patch);
-  }
+  const analyzeAndSave = createAnalyzeAndSave(store, env);
+  const handleTelegramUpdate = createTelegramHandler({ store, env, fetchFn, analyzeAndSave, logger });
 
   function sendJson(res, code, obj) {
     const body = JSON.stringify(obj);
@@ -76,11 +68,8 @@ function createApp(opts = {}) {
         if (env.TELEGRAM_WEBHOOK_SECRET &&
             req.headers['x-telegram-bot-api-secret-token'] !== env.TELEGRAM_WEBHOOK_SECRET)
           return sendJson(res, 401, { ok: false, error: 'secret نامعتبر' });
-        const input = parseTelegramUpdate(await readBody(req));
-        if (!input) return sendJson(res, 200, { ok: true, ignored: true });
-        const { item, duplicate } = store.createItem(input);
-        if (!duplicate) await analyzeAndSave(item);
-        return sendJson(res, 200, { ok: true, id: item.id, duplicate });
+        const result = await handleTelegramUpdate(await readBody(req));
+        return sendJson(res, 200, result);
       }
       if (p === '/webhooks/instagram' && req.method === 'GET') {
         const mode = url.searchParams.get('hub.mode');
@@ -136,7 +125,13 @@ function createApp(opts = {}) {
           return sendJson(res, 200, {
             ok: true,
             llm: { configured: llmConfigured(env), baseUrl: cfg.baseUrl || null, model: cfg.model || null, visionModel: cfg.visionModel || null, mode: llmConfigured(env) ? 'llm' : 'offline' },
-            telegram: { configured: !!env.TELEGRAM_BOT_TOKEN, webhookSecret: !!env.TELEGRAM_WEBHOOK_SECRET },
+            telegram: {
+              configured: !!env.TELEGRAM_BOT_TOKEN,
+              webhookSecret: !!env.TELEGRAM_WEBHOOK_SECRET,
+              allowlistConfigured: telegramAllowedIds(env).length > 0,
+              allowedUserCount: telegramAllowedIds(env).length,
+              panelUrl: !!env.PANEL_URL,
+            },
             instagram: {
               verifyToken: !!env.INSTAGRAM_VERIFY_TOKEN,
               accessToken: !!env.INSTAGRAM_ACCESS_TOKEN,
@@ -258,7 +253,7 @@ function createApp(opts = {}) {
     }
   });
 
-  return { server, store };
+  return { server, store, handleTelegramUpdate, analyzeAndSave };
 }
 
 module.exports = { createApp, loadEnvFile };

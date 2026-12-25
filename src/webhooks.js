@@ -1,24 +1,53 @@
 'use strict';
 const { extractLinks } = require('./analyzer');
 
-/** پارس آپدیت تلگرام → ورودی آیتم. متن، کپشن، لینک و فوروارد را می‌گیرد. */
+/** لینک‌های داخل entities تلگرام (لینک‌های مخفی زیر متن) را هم می‌گیرد. */
+function entityLinks(msg) {
+  const out = [];
+  for (const e of [...(msg.entities || []), ...(msg.caption_entities || [])]) {
+    if (e.type === 'text_link' && e.url) out.push(e.url);
+    if (e.type === 'url') {
+      const src = msg.text || msg.caption || '';
+      const found = src.slice(e.offset, e.offset + e.length);
+      if (found) out.push(found.startsWith('http') ? found : 'https://' + found);
+    }
+  }
+  return out;
+}
+
+/** پارس آپدیت تلگرام → ورودی آیتم. متن، کپشن، لینک، فوروارد و مدیا را می‌گیرد.
+ *  فایل مدیا دانلود نمی‌شود؛ فقط نوع مدیا و کپشن/متن ثبت می‌شود. */
 function parseTelegramUpdate(update) {
   const msg = update && (update.message || update.edited_message || update.channel_post);
-  if (!msg) return null;
+  if (!msg || !msg.chat) return null;
   const text = msg.text || msg.caption || '';
-  const links = extractLinks(text);
+  const links = [...new Set([...extractLinks(text), ...entityLinks(msg)])];
   const from = msg.from || {};
-  const isDmForward = /^(دایرکت|dm)\s*[:：]/i.test(text.trim());
+  const isForward = !!(msg.forward_origin || msg.forward_from || msg.forward_from_chat);
+  const isDmForward = /^(دایرکت|dm)\s*[:：]/i.test(text.trim()) || (isForward && links.length > 0);
+  const mediaType = msg.video ? 'video' : msg.photo ? 'photo' : msg.document ? 'file'
+    : msg.voice ? 'voice' : msg.audio ? 'audio' : 'text';
+  const sourceUrl = links.find(l => /instagram\.com\/(reel|p|tv)\//.test(l)) || '';
+  const origin = msg.forward_origin || {};
+  const originChat = origin.chat || origin.sender_user || msg.forward_from_chat || msg.forward_from || {};
   return {
     sourceType: isDmForward ? 'dm' : 'telegram',
     title: text.split('\n')[0].replace(/^(دایرکت|dm)\s*[:：]\s*/i, '').slice(0, 90),
     rawText: text,
-    sourceUrl: links.find(l => /instagram\.com\/(reel|p)\//.test(l)) || '',
-    author: from.username || '',
-    mediaType: msg.video ? 'video' : msg.photo ? 'photo' : msg.document ? 'file' : 'text',
-    externalId: 'tg:' + msg.chat.id + ':' + msg.message_id,
+    caption: msg.caption || '',
+    sourceUrl,
+    author: originChat.username || from.username || '',
+    mediaType,
+    // اگر لینک اینستا یا متن داریم، dedupe بر اساس همان انجام می‌شود تا ارسال دوبارهٔ
+    // همان لینک «تکراری» شناخته شود؛ برای مدیای بدون متن، شناسهٔ پیام ملاک است.
+    externalId: (sourceUrl || text.trim()) ? '' : 'tg:' + msg.chat.id + ':' + msg.message_id,
     links,
     leadMagnet: isDmForward ? { keyword: '', dmText: text, links } : null,
+    _userId: from.id ? String(from.id) : '',
+    _chatId: msg.chat.id,
+    _messageId: msg.message_id,
+    _text: text,
+    _isMedia: mediaType !== 'text',
   };
 }
 
