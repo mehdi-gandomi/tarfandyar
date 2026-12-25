@@ -24,12 +24,13 @@ async function toolStatus(env = process.env) {
     const r = await run(cmd, args, 8000);
     return { name, available: r.ok, hint: r.ok ? '' : 'نصب نیست یا در PATH نیست' };
   };
-  const [ytdlp, ffmpeg, whisper] = await Promise.all([
+  const [ytdlp, ffmpeg, whisper, tinyasr] = await Promise.all([
     check('yt-dlp', env.YTDLP_PATH || 'yt-dlp', ['--version']),
     check('ffmpeg', env.FFMPEG_PATH || 'ffmpeg', ['-version']),
     check('whisper', env.WHISPER_PATH || 'whisper', ['--help']),
+    check('tinyasr', env.TINYASR_BIN || 'tarfandyar-tinyasr', ['--help']),
   ]);
-  return { ytdlp, ffmpeg, whisper, cookiesFileConfigured: !!(env.YTDLP_COOKIES_FILE && fs.existsSync(env.YTDLP_COOKIES_FILE)) };
+  return { ytdlp, ffmpeg, whisper, tinyasr, cookiesFileConfigured: !!(env.YTDLP_COOKIES_FILE && fs.existsSync(env.YTDLP_COOKIES_FILE)) };
 }
 
 /** تلاش برای دانلود مدیای یک آیتم. خروجی: {ok, status, message, file?} */

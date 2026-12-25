@@ -165,7 +165,7 @@ function createApp(opts = {}) {
               allowedSenderCount: allowedSenderIds(env).length,
               lastSenderId: lastInstagramSenderId || null,
             },
-            transcribe: (() => { const c = transcribeConfig(env); return { provider: c.provider, configured: c.configured, model: c.model || null }; })(),
+            transcribe: (() => { const c = transcribeConfig(env); return { provider: c.provider, configured: c.configured, model: c.provider === 'tinyasr' ? 'TinyASR ' + (c.language || 'fa') : (c.model || null), language: c.language || null }; })(),
             adminProtected: !!env.ADMIN_TOKEN,
             tools: await toolStatus(env),
           });
@@ -287,7 +287,7 @@ function createApp(opts = {}) {
             const tc = transcribeConfig(env);
             if (!tc.configured) {
               return sendJson(res, 501, { ok: false, status: 'needs_transcript_no_provider',
-                message: 'ارائه‌دهندهٔ رونویسی تنظیم نیست؛ TRANSCRIBE_PROVIDER (nvidia/groq/local) و کلیدش را در .env بگذار، یا ترنسکریپت را دستی بچسبان.' });
+                message: 'ارائه‌دهندهٔ رونویسی تنظیم نیست؛ TRANSCRIBE_PROVIDER (tinyasr/nvidia/groq/local) را در .env بگذار، یا ترنسکریپت را دستی بچسبان.' });
             }
             const dir = path.join(path.dirname(dataFile), 'media');
             let file = fs.existsSync(dir) ? fs.readdirSync(dir).find(f => f.startsWith(item.id + '.') && !f.endsWith('.txt')) : null;

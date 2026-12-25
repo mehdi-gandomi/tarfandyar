@@ -7,14 +7,14 @@
  * توجه: کامنت‌های پست دیگران از وبهوک رسمی اینستاگرام در دسترس نیست؛
  * فقط متنی که کاربر خودش بفرستد وارد این دروازه می‌شود.
  *
- * ارائه‌دهنده با env انتخاب می‌شود: TRANSCRIBE_PROVIDER = nvidia|groq|local|none
+ * ارائه‌دهنده با env انتخاب می‌شود: TRANSCRIBE_PROVIDER = tinyasr|nvidia|groq|local|none
  * پیش‌فرض امن none است: بدون تنظیم، هیچ موفقیتی جعل نمی‌شود و وضعیت
  * «نیاز به رونویسی ولی ارائه‌دهنده تنظیم نیست» روی آیتم ثبت می‌شود.
  * کلید فقط از env می‌آید و در هیچ خطا/لاگی چاپ نمی‌شود. */
 const fs = require('fs');
 const path = require('path');
 const { llmConfig, llmConfigured } = require('./llm');
-const { fetchMedia, transcribe: transcribeLocal } = require('./media');
+const { fetchMedia, transcribe: transcribeLocal, run } = require('./media');
 
 /** همهٔ متن‌های موجود آیتم، قبل از هر دانلود/رونویسی. */
 function collectExistingText(item) {
@@ -92,17 +92,27 @@ async function assessSufficiency(item, env = process.env, fetchFn = fetch) {
 function transcribeConfig(env = process.env) {
   const provider = String(env.TRANSCRIBE_PROVIDER || 'none').trim().toLowerCase();
   const cfg = {
-    provider: ['nvidia', 'groq', 'local', 'none'].includes(provider) ? provider : 'none',
+    provider: ['tinyasr', 'nvidia', 'groq', 'local', 'none'].includes(provider) ? provider : 'none',
     apiKey: env.TRANSCRIBE_API_KEY || '',
     baseUrl: String(env.TRANSCRIBE_BASE_URL || '').replace(/\/+$/, ''),
     model: env.TRANSCRIBE_MODEL || '',
     language: env.TRANSCRIBE_LANGUAGE || '',
     nvidiaAsrUrl: String(env.NVIDIA_ASR_URL || '').trim(),
+    tinyasrBin: env.TINYASR_BIN || 'tarfandyar-tinyasr',
+    tinyasrModel: env.TINYASR_MODEL || '',
+    tinyasrModelEn: env.TINYASR_MODEL_EN || '',
+    tinyasrVad: env.TINYASR_VAD || '',
+    tinyasrThreads: Math.max(1, Math.min(16, Number(env.TINYASR_THREADS || 4) || 4)),
+    ffmpegPath: env.FFMPEG_PATH || 'ffmpeg',
   };
   if (cfg.provider === 'groq') {
     cfg.baseUrl = cfg.baseUrl || 'https://api.groq.com/openai/v1';
     cfg.model = cfg.model || 'whisper-large-v3-turbo';
     cfg.language = cfg.language || 'fa';
+  }
+  if (cfg.provider === 'tinyasr') {
+    cfg.language = cfg.language || 'fa';
+    cfg.model = cfg.language === 'en' && cfg.tinyasrModelEn ? cfg.tinyasrModelEn : cfg.tinyasrModel;
   }
   if (cfg.provider === 'nvidia') {
     // endpoint میزبانی‌شدهٔ HTTP برای whisper-large-v3 از منبع رسمی قطعی نشد
@@ -113,6 +123,7 @@ function transcribeConfig(env = process.env) {
   }
   cfg.configured =
     cfg.provider === 'local' ||
+    (cfg.provider === 'tinyasr' && !!cfg.model && !!cfg.tinyasrVad) ||
     (cfg.provider === 'groq' && !!cfg.apiKey) ||
     (cfg.provider === 'nvidia' && !!cfg.apiKey && !!cfg.nvidiaAsrUrl);
   return cfg;
@@ -124,22 +135,74 @@ function sanitizeKey(cfg, text) {
   return out;
 }
 
+/** TinyASR محلی: ffmpeg صدا را mono/16kHz می‌کند و CLI بومی مدل فارسی را اجرا می‌کند. */
+async function transcribeWithTinyAsr(file, cfg, opts = {}) {
+  const tmpWav = path.join(path.dirname(file), `.tinyasr-${process.pid}-${Date.now()}.wav`);
+  try {
+    const converted = await run(cfg.ffmpegPath, [
+      '-y', '-i', file, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', tmpWav,
+    ], 180000);
+    if (converted.error === 'not_installed') {
+      return { ok: false, status: 'tool_missing', provider: 'tinyasr', model: cfg.model,
+        message: 'ffmpeg نصب نیست؛ TinyASR برای تبدیل صدا به WAV شانزده کیلوهرتز به ffmpeg نیاز دارد.' };
+    }
+    if (!converted.ok) {
+      return { ok: false, status: 'transcribe_failed', provider: 'tinyasr', model: cfg.model,
+        message: 'تبدیل صدا برای TinyASR ناموفق بود.', detail: String(converted.err || '').slice(-500) };
+    }
+    const args = [
+      '--model', cfg.model, '--vad', cfg.tinyasrVad, '--wav', tmpWav,
+      '--language', cfg.language || 'fa', '--threads', String(cfg.tinyasrThreads), '--beam', '4',
+    ];
+    if (opts.contextTitle) args.push('--context-title', String(opts.contextTitle).slice(0, 500));
+    if (opts.contextCaption) args.push('--context-caption', String(opts.contextCaption).slice(0, 4000));
+    const result = await run(cfg.tinyasrBin, args, 600000);
+    if (result.error === 'not_installed') {
+      return { ok: false, status: 'tool_missing', provider: 'tinyasr', model: cfg.model,
+        message: 'باینری TinyASR پیدا نشد؛ در Docker آماده است و بیرون از Docker مسیر TINYASR_BIN را تنظیم کن.' };
+    }
+    let data = null;
+    try { data = JSON.parse(String(result.out || '').trim().split(/\r?\n/).pop()); } catch { /* خروجی نامعتبر */ }
+    if (!result.ok || !data || !data.ok) {
+      let detail = String(result.err || '').slice(-500);
+      try { detail = JSON.parse(detail.trim().split(/\r?\n/).pop()).error || detail; } catch { /* متن خام */ }
+      return { ok: false, status: 'transcribe_failed', provider: 'tinyasr', model: cfg.model,
+        message: 'رونویسی TinyASR ناموفق بود' + (detail ? ': ' + detail : '.'), detail };
+    }
+    const transcript = String(data.text || '').trim();
+    if (!transcript) return { ok: false, status: 'empty', provider: 'tinyasr', model: cfg.model, message: 'خروجی TinyASR خالی بود.' };
+    return {
+      ok: true, status: 'transcribed', provider: 'tinyasr', model: cfg.model, transcript,
+      words: Array.isArray(data.words) ? data.words : [],
+      language: data.language || cfg.language,
+      audioSeconds: data.audioSeconds || null,
+      elapsedMs: data.elapsedMs || null,
+      message: `رونویسی محلی با TinyASR (${data.language || cfg.language}) انجام شد.`,
+    };
+  } finally {
+    try { fs.unlinkSync(tmpWav); } catch { /* فایل موقت نبود */ }
+  }
+}
+
 /** رونویسی یک فایل با ارائه‌دهندهٔ تنظیم‌شده. هرگز موفقیت جعل نمی‌کند. */
-async function transcribeFile(file, env = process.env, fetchFn = fetch) {
+async function transcribeFile(file, env = process.env, fetchFn = fetch, opts = {}) {
   const cfg = transcribeConfig(env);
   if (cfg.provider === 'none') {
     return { ok: false, status: 'needs_transcript_no_provider', provider: 'none',
-      message: 'رونویسی لازم است ولی ارائه‌دهنده‌ای تنظیم نیست (TRANSCRIBE_PROVIDER). متن موجود تحلیل شد؛ برای رونویسی، nvidia/groq/local را در .env تنظیم کن یا ترنسکریپت را دستی بچسبان.' };
+      message: 'رونویسی لازم است ولی ارائه‌دهنده‌ای تنظیم نیست (TRANSCRIBE_PROVIDER). متن موجود تحلیل شد؛ برای رونویسی، tinyasr/nvidia/groq/local را در .env تنظیم کن یا ترنسکریپت را دستی بچسبان.' };
   }
   if (!cfg.configured) {
     return { ok: false, status: 'needs_transcript_no_provider', provider: cfg.provider,
-      message: cfg.provider === 'nvidia'
-        ? 'ارائه‌دهندهٔ انویدیا ناقص تنظیم شده: TRANSCRIBE_API_KEY و NVIDIA_ASR_URL (آدرس کامل endpoint مدل ASR از صفحهٔ مدل در build.nvidia.com) هر دو لازم‌اند.'
-        : `ارائه‌دهندهٔ ${cfg.provider} ناقص تنظیم شده: TRANSCRIBE_API_KEY لازم است.` };
+      message: cfg.provider === 'tinyasr'
+        ? 'ارائه‌دهندهٔ TinyASR ناقص تنظیم شده: TINYASR_MODEL و TINYASR_VAD لازم‌اند (در Docker آماده‌اند).'
+        : cfg.provider === 'nvidia'
+          ? 'ارائه‌دهندهٔ انویدیا ناقص تنظیم شده: TRANSCRIBE_API_KEY و NVIDIA_ASR_URL (آدرس کامل endpoint مدل ASR از صفحهٔ مدل در build.nvidia.com) هر دو لازم‌اند.'
+          : `ارائه‌دهندهٔ ${cfg.provider} ناقص تنظیم شده: TRANSCRIBE_API_KEY لازم است.` };
   }
   if (!file || !fs.existsSync(file)) {
     return { ok: false, status: 'no_file', provider: cfg.provider, message: 'فایل مدیا برای رونویسی در دسترس نیست (دانلود انجام نشده یا ناموفق بوده).' };
   }
+  if (cfg.provider === 'tinyasr') return transcribeWithTinyAsr(file, cfg, opts);
   if (cfg.provider === 'local') {
     const r = await transcribeLocal(file, env);
     return { ...r, provider: 'local', model: env.WHISPER_MODEL || 'small' };
@@ -210,7 +273,10 @@ async function ensureTranscript(item, { env = process.env, fetchFn = fetch, down
     }
     file = dl.file;
   }
-  const r = await transcribeFn(file, env, fetchFn);
+  const r = await transcribeFn(file, env, fetchFn, {
+    contextTitle: item.title || '',
+    contextCaption: [item.caption, item.rawText, item.leadMagnet && item.leadMagnet.dmText].filter(Boolean).join('\n'),
+  });
   if (!r.ok) {
     return { item, transcriptStatus: r.status, transcriptReason: r.message };
   }
@@ -233,5 +299,5 @@ const STATUS_FA = {
 
 module.exports = {
   collectExistingText, assessOffline, assessSufficiency,
-  transcribeConfig, transcribeFile, ensureTranscript, hasMedia, STATUS_FA,
+  transcribeConfig, transcribeFile, transcribeWithTinyAsr, ensureTranscript, hasMedia, STATUS_FA,
 };
