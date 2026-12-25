@@ -4,7 +4,12 @@
  *  آیتم ذخیره و تحلیل و دسته‌بندی می‌شود و جواب تأییدی در همان چت برمی‌گردد.
  *  همین handler هم برای webhook و هم برای polling استفاده می‌شود.
  *  توکن فقط از env می‌آید و در هیچ خطا یا لاگی چاپ نمی‌شود. */
+const fs = require('fs');
+const path = require('path');
 const { parseTelegramUpdate } = require('./webhooks');
+
+const VOICE_MEDIA_TYPES = ['voice', 'audio', 'video_note'];
+const TELEGRAM_DOWNLOAD_LIMIT_BYTES = 20 * 1024 * 1024; // سقف دانلود فایل برای بات تلگرام
 
 function allowedUserIds(env = process.env) {
   return String(env.TELEGRAM_ALLOWED_USER_IDS || '')
@@ -44,6 +49,78 @@ async function telegramApi(env, method, payload = {}, fetchFn = fetch) {
   }
 }
 
+function voiceExtension(filePath, mime, mediaType) {
+  let ext = path.extname(String(filePath || '')).slice(1).toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (ext === 'oga') ext = 'ogg'; // ویس تلگرام ogg/opus است؛ پسوند oga را ارائه‌دهنده‌ها نمی‌شناسند
+  if (ext && ext.length <= 5) return ext;
+  const byMime = { 'audio/ogg': 'ogg', 'audio/opus': 'ogg', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a',
+    'audio/x-m4a': 'm4a', 'audio/wav': 'wav', 'audio/flac': 'flac', 'audio/webm': 'webm', 'video/mp4': 'mp4' };
+  return byMime[String(mime || '').toLowerCase()]
+    || (mediaType === 'video_note' ? 'mp4' : mediaType === 'audio' ? 'mp3' : 'ogg');
+}
+
+/**
+ * دانلود ویس/صدای تلگرام: getFile و بعد GET فایل، ذخیره زیر پوشهٔ مدیا.
+ * خروجی همیشه آبجکت است؛ توکن در هیچ پیام/خطایی نمی‌آید و موفقیتی جعل نمی‌شود.
+ */
+async function downloadTelegramVoice({ env = process.env, fetchFn = fetch, fileId, mime = '',
+  mediaType = 'voice', fileSize = null, itemId = 'voice', messageId = '', mediaDir } = {}) {
+  if (!fileId) return { ok: false, status: 'no_file_id', message: 'شناسهٔ فایل ویس در پیام تلگرام نبود.' };
+  if (fileSize && Number(fileSize) > TELEGRAM_DOWNLOAD_LIMIT_BYTES) {
+    return { ok: false, status: 'too_large',
+      message: 'ویس بزرگ‌تر از سقف دانلود بات تلگرام (۲۰ مگابایت) است و دانلود نشد؛ فایل کوچک‌تر بفرست یا متن/ترنسکریپت را دستی بچسبان.' };
+  }
+  if (!env.TELEGRAM_BOT_TOKEN) {
+    return { ok: false, status: 'no_token', message: 'توکن بات تلگرام تنظیم نیست؛ ویس دانلود نشد.' };
+  }
+  const info = await telegramApi(env, 'getFile', { file_id: fileId }, fetchFn);
+  if (!info.ok || !info.result || !info.result.file_path) {
+    return { ok: false, status: 'download_failed',
+      message: sanitize(env, `گرفتن فایل ویس از تلگرام ناموفق بود: ${info.error || info.reason || 'پاسخ نامعتبر'}`) };
+  }
+  const filePath = String(info.result.file_path);
+  if (filePath.startsWith('/') || filePath.includes('..') || filePath.includes('\\')) {
+    return { ok: false, status: 'download_failed', message: 'مسیر فایل برگشتی از تلگرام نامعتبر بود؛ ویس دانلود نشد.' };
+  }
+  if (info.result.file_size && Number(info.result.file_size) > TELEGRAM_DOWNLOAD_LIMIT_BYTES) {
+    return { ok: false, status: 'too_large',
+      message: 'ویس بزرگ‌تر از سقف دانلود بات تلگرام (۲۰ مگابایت) است و دانلود نشد؛ فایل کوچک‌تر بفرست یا متن/ترنسکریپت را دستی بچسبان.' };
+  }
+  const base = String(env.TELEGRAM_API_BASE_URL || 'https://api.telegram.org').replace(/\/+$/, '');
+  const timeoutMs = Math.max(1000, Number(env.TELEGRAM_DOWNLOAD_TIMEOUT_MS || 60000) || 60000);
+  let buffer;
+  try {
+    const init = { method: 'GET' };
+    if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) init.signal = AbortSignal.timeout(timeoutMs);
+    const res = await fetchFn(`${base}/file/bot${env.TELEGRAM_BOT_TOKEN}/${filePath}`, init);
+    if (!res.ok) {
+      return { ok: false, status: 'download_failed',
+        message: `دانلود ویس از تلگرام ناموفق بود: HTTP ${res.status}` };
+    }
+    buffer = Buffer.from(await res.arrayBuffer());
+  } catch (e) {
+    return { ok: false, status: 'download_failed',
+      message: sanitize(env, `دانلود ویس از تلگرام ناموفق بود: ${(e && e.message) || e}`) };
+  }
+  if (!buffer.length) return { ok: false, status: 'download_failed', message: 'فایل ویس دانلودشده خالی بود.' };
+  if (buffer.length > TELEGRAM_DOWNLOAD_LIMIT_BYTES) {
+    return { ok: false, status: 'too_large',
+      message: 'ویس بزرگ‌تر از سقف دانلود بات تلگرام (۲۰ مگابایت) است و ذخیره نشد.' };
+  }
+  const dir = env.MEDIA_DIR || mediaDir || path.join(__dirname, '..', 'data', 'media');
+  const safeId = String(itemId).replace(/[^a-zA-Z0-9_-]/g, '') || 'voice';
+  const safeMsg = String(messageId).replace(/[^a-zA-Z0-9_-]/g, '');
+  const file = path.join(dir, `${safeId}${safeMsg ? '-' + safeMsg : ''}.${voiceExtension(filePath, mime, mediaType)}`);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, buffer);
+  } catch (e) {
+    return { ok: false, status: 'download_failed',
+      message: sanitize(env, `ذخیرهٔ فایل ویس ناموفق بود: ${(e && e.message) || e}`) };
+  }
+  return { ok: true, status: 'downloaded', file, size: buffer.length, message: 'ویس از تلگرام دانلود شد.' };
+}
+
 function panelButton(env) {
   const url = String(env.PANEL_URL || '').trim();
   if (!/^https?:\/\//.test(url)) return undefined;
@@ -77,10 +154,22 @@ function confirmationText(item, duplicate, isMedia = false) {
   if (tags.length) lines.push('تگ: ' + tags.map(t => '#' + t).join(' '));
   if (a.practicalTip) lines.push('نکتهٔ عملی: ' + String(a.practicalTip).slice(0, 220));
   const ts = item && item.transcriptStatus;
+  const isVoice = VOICE_MEDIA_TYPES.includes(String((item && item.mediaType) || ''));
+  const voiceLabel = item && item.mediaType === 'audio' ? 'فایل صوتی'
+    : item && item.mediaType === 'video_note' ? 'پیام ویدیویی' : 'ویس';
+  const reason = item && item.transcriptReason ? String(item.transcriptReason).slice(0, 220) : '';
   if (ts === 'skipped_caption_sufficient') lines.push('🎙 رونویسی لازم نشد؛ کپشن/متن برای استخراج ابزار و مراحل کافی بود.');
-  else if (ts === 'transcribed') lines.push('🎙 ویدیو رونویسی شد و متن آن هم تحلیل شد.');
-  else if (ts && ts.startsWith('needs_transcript')) lines.push('🎙 متن موجود کافی نبود و رونویسی انجام نشد؛ دلیلش در پنل روی آیتم ثبت شده.');
-  if (isMedia) lines.push('توجه: فعلاً متن و کپشن ثبت می‌شود و خود فایل مدیا دانلود نمی‌شود.');
+  else if (ts === 'transcribed') lines.push(isVoice
+    ? `🎙 ${voiceLabel} دانلود و رونویسی شد و متنش هم تحلیل شد.`
+    : '🎙 ویدیو رونویسی شد و متن آن هم تحلیل شد.');
+  else if (isVoice && ts === 'needs_transcript_download_failed') {
+    lines.push(`🎙 ${voiceLabel} رسید ولی دانلود/رونویسی‌اش ناموفق بود${reason ? ': ' + reason : '؛ دلیلش در پنل روی آیتم ثبت شده.'}`);
+  } else if (isVoice && ts === 'needs_transcript_no_provider') {
+    lines.push(`🎙 ${voiceLabel} رسید و دانلود شد، ولی ارائه‌دهندهٔ رونویسی تنظیم نیست؛ دلیلش در پنل روی آیتم ثبت شده.`);
+  } else if (isVoice && ['transcribe_failed', 'empty', 'no_file'].includes(ts)) {
+    lines.push(`🎙 ${voiceLabel} رسید ولی رونویسی‌اش ناموفق بود${reason ? ': ' + reason : '؛ دلیلش در پنل روی آیتم ثبت شده.'}`);
+  } else if (ts && ts.startsWith('needs_transcript')) lines.push('🎙 متن موجود کافی نبود و رونویسی انجام نشد؛ دلیلش در پنل روی آیتم ثبت شده.');
+  if (isMedia && !isVoice) lines.push('توجه: فعلاً متن و کپشن ثبت می‌شود و خود فایل مدیا دانلود نمی‌شود.');
   return lines.join('\n');
 }
 
@@ -91,6 +180,7 @@ function helpText() {
     '• لینک پست یا ریل اینستاگرام',
     '• متن یک ترفند یا نکته',
     '• متن دایرکت lead-magnet (همانی که بعد از کامنت گذاشتن برات اومده) — با «دایرکت:» شروعش کن یا همان متن را فوروارد کن',
+    '• ویس یا فایل صوتی (دانلود و با ارائه‌دهندهٔ رونویسی تنظیم‌شده به متن تبدیل می‌شود؛ سقف دانلود بات ۲۰ مگابایت)',
     '• عکس/ویدیو/فایل با کپشن (فعلاً متن و کپشن ثبت می‌شود، خود فایل دانلود نمی‌شود)',
     '',
     'دستورها:',
@@ -142,7 +232,7 @@ function parseCommand(text) {
  * deps: store, env, fetchFn, analyzeAndSave, logger
  * خروجی همیشه آبجکت است و throw نمی‌کند؛ خطای ارسال جواب، ثبت آیتم را خراب نمی‌کند.
  */
-function createTelegramHandler({ store, env = process.env, fetchFn = fetch, analyzeAndSave, logger = console } = {}) {
+function createTelegramHandler({ store, env = process.env, fetchFn = fetch, analyzeAndSave, logger = console, mediaDir } = {}) {
   async function reply(chatId, text, opts = {}) {
     const r = await sendTelegramMessage({ env, chatId, text, fetchFn, ...opts });
     if (!r.sent && !r.skipped) logger.log(`[telegram] ارسال جواب ناموفق بود: ${r.error}`);
@@ -179,10 +269,46 @@ function createTelegramHandler({ store, env = process.env, fetchFn = fetch, anal
     }
     if (!text.trim() && !isMedia) return { ok: true, ignored: true, reason: 'empty' };
 
+    const voice = {
+      fileId: input._voiceFileId || '', mime: input._voiceMime || '',
+      duration: input._voiceDuration || null, size: input._voiceSize || null,
+    };
+    const isVoice = VOICE_MEDIA_TYPES.includes(input.mediaType) && !!voice.fileId;
     delete input._userId; delete input._chatId; delete input._messageId;
     delete input._text; delete input._isMedia;
+    delete input._voiceFileId; delete input._voiceMime;
+    delete input._voiceDuration; delete input._voiceSize;
     const { item, duplicate } = store.createItem(input);
-    const saved = duplicate ? item : await analyzeAndSave(item);
+    let saved = item;
+    if (!duplicate) {
+      let voiceFailure = null;
+      if (isVoice) {
+        const dl = await downloadTelegramVoice({ env, fetchFn, fileId: voice.fileId,
+          mime: voice.mime, mediaType: item.mediaType, fileSize: voice.size,
+          itemId: item.id, messageId, mediaDir });
+        if (dl.ok) {
+          saved = store.updateItem(item.id, { mediaFile: dl.file, mediaStatus: 'downloaded',
+            durationSeconds: voice.duration || item.durationSeconds || null }) || item;
+        } else {
+          voiceFailure = dl;
+          saved = store.updateItem(item.id, {
+            mediaStatus: dl.status === 'too_large' ? 'too_large' : 'download_failed',
+            transcriptStatus: 'needs_transcript_download_failed',
+            transcriptReason: dl.message,
+          }) || item;
+        }
+      }
+      saved = await analyzeAndSave(saved);
+      // تحلیل، وضعیت رونویسی را از دروازه می‌نویسد؛ اگر دانلود ویس از اول
+      // ناموفق بوده، دلیل واقعی دانلود باید روی آیتم بماند، نه حدس دروازه.
+      if (voiceFailure) {
+        saved = store.updateItem(item.id, {
+          mediaStatus: voiceFailure.status === 'too_large' ? 'too_large' : 'download_failed',
+          transcriptStatus: 'needs_transcript_download_failed',
+          transcriptReason: voiceFailure.message,
+        }) || saved;
+      }
+    }
     const r = await reply(chatId, confirmationText(saved, duplicate, isMedia),
       { replyToMessageId: messageId, withPanelButton: true });
     return { ok: true, action: 'item', id: item.id, duplicate, reply: r };
@@ -255,7 +381,8 @@ async function runPolling({ env = process.env, fetchFn = fetch, handleUpdate, lo
 }
 
 module.exports = {
-  allowedUserIds, isUserAllowed, telegramApi, sendTelegramMessage,
+  allowedUserIds, isUserAllowed, telegramApi, sendTelegramMessage, downloadTelegramVoice,
+  VOICE_MEDIA_TYPES, TELEGRAM_DOWNLOAD_LIMIT_BYTES,
   confirmationText, helpText, statsText, latestText, searchText, parseCommand,
   createTelegramHandler, getMe, getWebhookInfo, deleteWebhook, setWebhook,
   pollOnce, runPolling,

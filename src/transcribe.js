@@ -442,7 +442,7 @@ async function transcribeFile(file, env = process.env, fetchFn = fetch, opts = {
 }
 
 function hasMedia(item) {
-  if (['video', 'reel', 'audio', 'voice'].includes(String(item.mediaType || '').toLowerCase())) return true;
+  if (['video', 'reel', 'audio', 'voice', 'video_note'].includes(String(item.mediaType || '').toLowerCase())) return true;
   return /instagram\.com\/(reel|reels|p|tv)\//i.test(item.sourceUrl || '');
 }
 

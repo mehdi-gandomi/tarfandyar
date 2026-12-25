@@ -178,3 +178,134 @@ test('تمدید توکن اینستا با fetch جعلی: endpoint رسمی، 
   assert.ok(updated.includes('INSTAGRAM_ACCESS_TOKEN=new-token-not-real'));
   assert.ok(updated.includes('PORT=4173') && updated.includes('X=1'));
 });
+
+const { parseTelegramUpdate } = require('../src/webhooks');
+
+/** fetch جعلی مسیر ویس: getFile ← دانلود فایل ← رونویسی واج‌لبز ← sendMessage. */
+function fakeVoiceFetch(calls, { filePath = 'voice/file_1.oga', downloadStatus = 200 } = {}) {
+  return async (url, init = {}) => {
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    calls.push({ url, body, form: init.body instanceof FormData ? init.body : null });
+    if (url.endsWith('/getFile')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true,
+        result: { file_id: body.file_id, file_path: filePath, file_size: 1234 } }) };
+    }
+    if (url.includes('/file/bot')) {
+      return { ok: downloadStatus === 200, status: downloadStatus,
+        arrayBuffer: async () => new TextEncoder().encode('fake-voice-bytes').buffer,
+        json: async () => ({ ok: false }) };
+    }
+    if (url.includes('api.vajlabs.ir')) {
+      return { ok: true, status: 200, json: async () => ({
+        id: 'tr_1', model: 'shur-sync-stt', audio_duration_ms: 12000,
+        text: 'ترفند ویس ساختگی: اول با داکر پروژه را اجرا کن و بعد در گیت‌هاب منتشرش کن',
+        tokens: [],
+      }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, result: { message_id: 99 } }) };
+  };
+}
+const voiceMsg = (extra = {}, messageId = 21) => ({
+  update_id: 900 + messageId,
+  message: { message_id: messageId, chat: { id: 1042 }, from: { id: 42, username: 'mehdi' },
+    voice: { file_id: 'voice-file-1', mime_type: 'audio/ogg', duration: 12, file_size: 1234 }, ...extra },
+});
+
+test('ویس تلگرام: دانلود، ذخیره و رونویسی تا تحلیل؛ ارسال دوباره دانلود تکراری ندارد', async () => {
+  const mediaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tarfandyar-media-'));
+  try {
+    const parsed = parseTelegramUpdate(voiceMsg());
+    assert.equal(parsed.mediaType, 'voice');
+    assert.equal(parsed._voiceFileId, 'voice-file-1');
+    assert.equal(parsed._voiceDuration, 12);
+    assert.equal(parsed.durationSeconds, 12);
+
+    const calls = [];
+    const app = makeApp({ MEDIA_DIR: mediaDir, TRANSCRIBE_PROVIDER: 'vajlabs',
+      VAJLABS_API_KEY: 'vajlabs-test-key-not-real' }, fakeVoiceFetch(calls));
+    const r = await app.handleTelegramUpdate(voiceMsg());
+    assert.equal(r.duplicate, false);
+    const item = app.store.getItem(r.id);
+    // فایل دانلود و روی آیتم ثبت شده؛ پسوند oga تلگرام به ogg نرمال شده
+    assert.ok(item.mediaFile.startsWith(mediaDir));
+    assert.ok(item.mediaFile.endsWith('.ogg'));
+    assert.equal(fs.readFileSync(item.mediaFile, 'utf8'), 'fake-voice-bytes');
+    assert.equal(item.durationSeconds, 12);
+    assert.equal(item.mediaStatus, 'downloaded');
+    // مسیر کامل تا تبدیل به متن با پاسخ شبیه‌سازی‌شده
+    assert.equal(item.transcriptStatus, 'transcribed');
+    assert.match(item.transcript, /ترفند ویس ساختگی/);
+    const getFile = calls.find(c => c.url.endsWith('/getFile'));
+    assert.equal(getFile.body.file_id, 'voice-file-1');
+    assert.ok(calls.some(c => c.url.includes('/file/bot') && c.url.endsWith('voice/file_1.oga')));
+    const stt = calls.find(c => c.url.includes('api.vajlabs.ir'));
+    assert.equal(stt.form.get('model'), 'shur-sync-stt');
+    assert.equal(stt.form.get('file').name.endsWith('.ogg'), true);
+    assert.ok(sentTexts(calls)[0].includes('ویس دانلود و رونویسی شد'));
+    assert.ok(!sentTexts(calls)[0].includes('test-token-not-real'));
+    assert.ok(!JSON.stringify(item).includes('test-token-not-real'));
+    assert.ok(!('_voiceFileId' in item));
+
+    const again = await app.handleTelegramUpdate(voiceMsg());
+    assert.equal(again.duplicate, true);
+    assert.equal(calls.filter(c => c.url.endsWith('/getFile')).length, 1);
+  } finally { fs.rmSync(mediaDir, { recursive: true, force: true }); }
+});
+
+test('ویس تلگرام با خطای دانلود: آیتم با وضعیت صادقانه ذخیره می‌شود و توکن لو نمی‌رود', async () => {
+  const mediaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tarfandyar-media-'));
+  try {
+    const calls = [];
+    const app = makeApp({ MEDIA_DIR: mediaDir, TRANSCRIBE_PROVIDER: 'vajlabs',
+      VAJLABS_API_KEY: 'vajlabs-test-key-not-real' },
+      fakeVoiceFetch(calls, { downloadStatus: 404 }));
+    const r = await app.handleTelegramUpdate(voiceMsg({}, 22));
+    assert.equal(r.duplicate, false);
+    const item = app.store.getItem(r.id);
+    assert.equal(item.mediaStatus, 'download_failed');
+    assert.equal(item.transcriptStatus, 'needs_transcript_download_failed');
+    assert.match(item.transcriptReason, /HTTP 404/);
+    assert.equal(item.transcript || '', '');
+    assert.ok(sentTexts(calls)[0].includes('دانلود/رونویسی‌اش ناموفق بود'));
+    assert.ok(!sentTexts(calls)[0].includes('test-token-not-real'));
+    assert.ok(!JSON.stringify(item).includes('test-token-not-real'));
+    assert.equal(calls.filter(c => c.url.includes('api.vajlabs.ir')).length, 0);
+  } finally { fs.rmSync(mediaDir, { recursive: true, force: true }); }
+});
+
+test('فایل صوتی تلگرام دانلود می‌شود؛ بدون ارائه‌دهنده وضعیت شفاف می‌گیرد', async () => {
+  const mediaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tarfandyar-media-'));
+  try {
+    const calls = [];
+    const app = makeApp({ MEDIA_DIR: mediaDir },
+      fakeVoiceFetch(calls, { filePath: 'music/song.mp3' }));
+    const r = await app.handleTelegramUpdate({
+      update_id: 930,
+      message: { message_id: 23, chat: { id: 1042 }, from: { id: 42 },
+        audio: { file_id: 'audio-file-1', mime_type: 'audio/mpeg', duration: 200, file_size: 9999 } },
+    });
+    const item = app.store.getItem(r.id);
+    assert.equal(item.mediaType, 'audio');
+    assert.ok(item.mediaFile.endsWith('.mp3'));
+    assert.equal(item.durationSeconds, 200);
+    assert.equal(item.transcriptStatus, 'needs_transcript_no_provider');
+    assert.ok(sentTexts(calls)[0].includes('فایل صوتی رسید و دانلود شد'));
+  } finally { fs.rmSync(mediaDir, { recursive: true, force: true }); }
+});
+
+test('ویس بزرگ‌تر از سقف بات دانلود نمی‌شود و دلیلش روی آیتم و در جواب می‌آید', async () => {
+  const mediaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tarfandyar-media-'));
+  try {
+    const calls = [];
+    const app = makeApp({ MEDIA_DIR: mediaDir }, fakeVoiceFetch(calls));
+    const big = voiceMsg({}, 24);
+    big.message.voice.file_size = 21 * 1024 * 1024;
+    const r = await app.handleTelegramUpdate(big);
+    const item = app.store.getItem(r.id);
+    assert.equal(item.mediaStatus, 'too_large');
+    assert.equal(item.transcriptStatus, 'needs_transcript_download_failed');
+    assert.match(item.transcriptReason, /۲۰ مگابایت/);
+    assert.equal(calls.filter(c => c.url.endsWith('/getFile')).length, 0);
+    assert.ok(sentTexts(calls)[0].includes('۲۰ مگابایت'));
+  } finally { fs.rmSync(mediaDir, { recursive: true, force: true }); }
+});

@@ -16,7 +16,8 @@ function entityLinks(msg) {
 }
 
 /** پارس آپدیت تلگرام → ورودی آیتم. متن، کپشن، لینک، فوروارد و مدیا را می‌گیرد.
- *  فایل مدیا دانلود نمی‌شود؛ فقط نوع مدیا و کپشن/متن ثبت می‌شود. */
+ *  ویس/صدا/پیام ویدیویی: شناسهٔ فایل در فیلدهای داخلی _voice* می‌آید تا handler
+ *  آن را دانلود و به رونویسی برساند؛ بقیهٔ مدیا (عکس/ویدیو/فایل) دانلود نمی‌شود. */
 function parseTelegramUpdate(update) {
   const msg = update && (update.message || update.edited_message || update.channel_post);
   if (!msg || !msg.chat) return null;
@@ -26,7 +27,8 @@ function parseTelegramUpdate(update) {
   const isForward = !!(msg.forward_origin || msg.forward_from || msg.forward_from_chat);
   const isDmForward = /^(دایرکت|dm)\s*[:：]/i.test(text.trim()) || (isForward && links.length > 0);
   const mediaType = msg.video ? 'video' : msg.photo ? 'photo' : msg.document ? 'file'
-    : msg.voice ? 'voice' : msg.audio ? 'audio' : 'text';
+    : msg.voice ? 'voice' : msg.audio ? 'audio' : msg.video_note ? 'video_note' : 'text';
+  const voiceFile = msg.voice || msg.audio || msg.video_note || null;
   const sourceUrl = links.find(l => /instagram\.com\/(reel|p|tv)\//.test(l)) || '';
   const origin = msg.forward_origin || {};
   const originChat = origin.chat || origin.sender_user || msg.forward_from_chat || msg.forward_from || {};
@@ -43,11 +45,16 @@ function parseTelegramUpdate(update) {
     externalId: (sourceUrl || text.trim()) ? '' : 'tg:' + msg.chat.id + ':' + msg.message_id,
     links,
     leadMagnet: isDmForward ? { keyword: '', dmText: text, links } : null,
+    durationSeconds: voiceFile && voiceFile.duration ? Number(voiceFile.duration) : null,
     _userId: from.id ? String(from.id) : '',
     _chatId: msg.chat.id,
     _messageId: msg.message_id,
     _text: text,
     _isMedia: mediaType !== 'text',
+    _voiceFileId: voiceFile && voiceFile.file_id ? String(voiceFile.file_id) : '',
+    _voiceMime: voiceFile && voiceFile.mime_type ? String(voiceFile.mime_type) : '',
+    _voiceDuration: voiceFile && voiceFile.duration ? Number(voiceFile.duration) : null,
+    _voiceSize: voiceFile && voiceFile.file_size ? Number(voiceFile.file_size) : null,
   };
 }
 
