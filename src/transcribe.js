@@ -7,10 +7,11 @@
  * توجه: کامنت‌های پست دیگران از وبهوک رسمی اینستاگرام در دسترس نیست؛
  * فقط متنی که کاربر خودش بفرستد وارد این دروازه می‌شود.
  *
- * ارائه‌دهنده با env انتخاب می‌شود: TRANSCRIBE_PROVIDER = tinyasr|nvidia|groq|local|none
- * پیش‌فرض امن none است: بدون تنظیم، هیچ موفقیتی جعل نمی‌شود و وضعیت
- * «نیاز به رونویسی ولی ارائه‌دهنده تنظیم نیست» روی آیتم ثبت می‌شود.
- * کلید فقط از env می‌آید و در هیچ خطا/لاگی چاپ نمی‌شود. */
+ * ارائه‌دهنده با env انتخاب می‌شود: TRANSCRIBE_PROVIDER = tinyasr|vajlabs|nvidia|groq|local|none
+ * پیش‌فرض امن none است (در Docker، TinyASR محلی): بدون تنظیم، هیچ موفقیتی
+ * جعل نمی‌شود و وضعیت «نیاز به رونویسی ولی ارائه‌دهنده تنظیم نیست» روی آیتم
+ * ثبت می‌شود. واج‌لبز فقط گزینهٔ دومِ قابل انتخاب است و کلیدش فقط از
+ * VAJLABS_API_KEY سمت سرور خوانده می‌شود؛ کلید در هیچ خطا/لاگی چاپ نمی‌شود. */
 const fs = require('fs');
 const path = require('path');
 const { llmConfig, llmConfigured } = require('./llm');
@@ -91,12 +92,20 @@ async function assessSufficiency(item, env = process.env, fetchFn = fetch) {
 
 function transcribeConfig(env = process.env) {
   const provider = String(env.TRANSCRIBE_PROVIDER || 'none').trim().toLowerCase();
+  const vajlabsMode = String(env.VAJLABS_MODE || 'auto').trim().toLowerCase();
   const cfg = {
-    provider: ['tinyasr', 'nvidia', 'groq', 'local', 'none'].includes(provider) ? provider : 'none',
+    provider: ['tinyasr', 'vajlabs', 'nvidia', 'groq', 'local', 'none'].includes(provider) ? provider : 'none',
     apiKey: env.TRANSCRIBE_API_KEY || '',
     baseUrl: String(env.TRANSCRIBE_BASE_URL || '').replace(/\/+$/, ''),
     model: env.TRANSCRIBE_MODEL || '',
     language: env.TRANSCRIBE_LANGUAGE || '',
+    // واج‌لبز: کلید فقط از VAJLABS_API_KEY (نه TRANSCRIBE_API_KEY) خوانده می‌شود.
+    vajlabsApiKey: env.VAJLABS_API_KEY || '',
+    vajlabsMode: ['auto', 'sync', 'async'].includes(vajlabsMode) ? vajlabsMode : 'auto',
+    vajlabsModel: String(env.VAJLABS_MODEL || '').trim(),
+    vajlabsBaseUrl: String(env.VAJLABS_BASE_URL || 'https://api.vajlabs.ir/v1').replace(/\/+$/, ''),
+    vajlabsPollIntervalMs: Math.max(250, Math.min(60000, Number(env.VAJLABS_POLL_INTERVAL_MS || 3000) || 3000)),
+    vajlabsPollTimeoutMs: Math.max(1000, Math.min(3600000, Number(env.VAJLABS_POLL_TIMEOUT_MS || 600000) || 600000)),
     nvidiaAsrUrl: String(env.NVIDIA_ASR_URL || '').trim(),
     tinyasrBin: env.TINYASR_BIN || 'tarfandyar-tinyasr',
     tinyasrModel: env.TINYASR_MODEL || '',
@@ -121,9 +130,16 @@ function transcribeConfig(env = process.env) {
     cfg.model = cfg.model || 'whisper-large-v3';
     cfg.language = cfg.language || 'en-US';
   }
+  if (cfg.provider === 'vajlabs') {
+    cfg.language = cfg.language || 'fa';
+    // مدل نمایشی برای وضعیت پنل؛ مدل واقعی هر درخواست در نتیجه برمی‌گردد
+    // (در حالت auto فایل بلند/بزرگ خودکار به ماهور Async می‌رود).
+    cfg.model = cfg.vajlabsModel || (cfg.vajlabsMode === 'async' ? 'mahur-async-stt' : 'shur-sync-stt');
+  }
   cfg.configured =
     cfg.provider === 'local' ||
     (cfg.provider === 'tinyasr' && !!cfg.model && !!cfg.tinyasrVad) ||
+    (cfg.provider === 'vajlabs' && !!cfg.vajlabsApiKey) ||
     (cfg.provider === 'groq' && !!cfg.apiKey) ||
     (cfg.provider === 'nvidia' && !!cfg.apiKey && !!cfg.nvidiaAsrUrl);
   return cfg;
@@ -132,6 +148,7 @@ function transcribeConfig(env = process.env) {
 function sanitizeKey(cfg, text) {
   let out = String(text || '');
   if (cfg.apiKey) out = out.split(cfg.apiKey).join('<key>');
+  if (cfg.vajlabsApiKey) out = out.split(cfg.vajlabsApiKey).join('<key>');
   return out;
 }
 
@@ -184,25 +201,215 @@ async function transcribeWithTinyAsr(file, cfg, opts = {}) {
   }
 }
 
+/** واج‌لبز (https://vajlabs.ir/docs) — گزینهٔ دوم، فقط با انتخاب صریح env.
+ * شور Sync (shur-sync-stt): ویس کوتاه، حداکثر ۲ دقیقه/۲۵ مگابایت.
+ * ماهور Async (mahur-async-stt): فایل بلند یا واژگان تخصصی؛ آپلود + ساخت
+ * کار + polling تا completed/failed، با context (اسم ابزارها از کپشن).
+ * POSTها هرگز خودکار تکرار نمی‌شوند تا هزینهٔ دوباره نتراشد؛ فقط polling
+ * (GET) تا سقف زمانی ادامه پیدا می‌کند. کلید فقط در هدر Authorization
+ * می‌رود و از همهٔ پیام‌های خطا حذف می‌شود. */
+const VAJLABS_SYNC_MODEL = 'shur-sync-stt';
+const VAJLABS_ASYNC_MODEL = 'mahur-async-stt';
+const VAJLABS_ASYNC_SIZE_BYTES = 24 * 1024 * 1024; // نزدیک سقف ۲۵ مگابایتی شور
+const VAJLABS_ASYNC_DURATION_SECONDS = 110; // نزدیک سقف ۲ دقیقه‌ای شور
+
+function vajlabsUseAsync(cfg, file, opts = {}) {
+  if (cfg.vajlabsModel === VAJLABS_ASYNC_MODEL) return true;
+  if (cfg.vajlabsModel === VAJLABS_SYNC_MODEL) return false;
+  if (cfg.vajlabsMode === 'async') return true;
+  if (cfg.vajlabsMode === 'sync') return false;
+  if (Number(opts.durationSeconds) > VAJLABS_ASYNC_DURATION_SECONDS) return true;
+  try { return fs.statSync(file).size > VAJLABS_ASYNC_SIZE_BYTES; } catch { return false; }
+}
+
+function vajlabsErrorInfo(data) {
+  const err = data && data.error;
+  if (err && typeof err === 'object') {
+    return { code: String(err.code || ''), message: String(err.message || '') };
+  }
+  if (typeof err === 'string') return { code: '', message: err };
+  return {
+    code: String((data && (data.error_code || data.code)) || ''),
+    message: String((data && (data.error_message || data.message)) || ''),
+  };
+}
+
+function vajlabsFailure(cfg, model, message) {
+  return { ok: false, status: 'transcribe_failed', provider: 'vajlabs', model,
+    message: sanitizeKey(cfg, message) };
+}
+
+function vajlabsHttpFailure(cfg, model, res, data, stepFa) {
+  const { code, message } = vajlabsErrorInfo(data);
+  const detail = [code, message].filter(Boolean).join(' — ').slice(0, 300);
+  return vajlabsFailure(cfg, model,
+    `رونویسی با واج‌لبز (${stepFa}) خطا داد: HTTP ${res.status}${detail ? ' — ' + detail : ''}.`);
+}
+
+async function readJsonSafe(res) {
+  try { return await res.json(); } catch { return null; }
+}
+
+function vajlabsWordsFromTokens(tokens) {
+  if (!Array.isArray(tokens)) return [];
+  return tokens.map((t) => ({
+    text: String((t && t.text) || ''),
+    start: t && t.start_ms != null ? Number(t.start_ms) / 1000 : null,
+    end: t && t.end_ms != null ? Number(t.end_ms) / 1000 : null,
+    confidence: t && t.confidence != null ? Number(t.confidence) : null,
+  })).filter((w) => w.text);
+}
+
+async function transcribeWithVajLabsSync(file, cfg, fetchFn, opts, started) {
+  const model = cfg.vajlabsModel || VAJLABS_SYNC_MODEL;
+  const form = new FormData();
+  form.append('file', new Blob([fs.readFileSync(file)]), path.basename(file));
+  form.append('model', model);
+  if (opts.clientReferenceId) form.append('client_reference_id', String(opts.clientReferenceId).slice(0, 200));
+  const res = await fetchFn(`${cfg.vajlabsBaseUrl}/transcriptions/sync`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${cfg.vajlabsApiKey}` },
+    body: form,
+  });
+  const data = await readJsonSafe(res);
+  if (!res.ok) return vajlabsHttpFailure(cfg, model, res, data, 'شور Sync');
+  const transcript = String((data && data.text) || '').trim();
+  if (!transcript) return { ok: false, status: 'empty', provider: 'vajlabs', model, message: 'خروجی واج‌لبز (شور) خالی بود.' };
+  return {
+    ok: true, status: 'transcribed', provider: 'vajlabs', model: (data && data.model) || model,
+    transcript,
+    tokens: Array.isArray(data.tokens) ? data.tokens : [],
+    words: vajlabsWordsFromTokens(data.tokens),
+    language: 'fa',
+    audioSeconds: data.audio_duration_ms != null ? Number(data.audio_duration_ms) / 1000 : null,
+    elapsedMs: Date.now() - started,
+    providerJobId: (data && data.id) || null,
+    message: `رونویسی با واج‌لبز شور Sync (${(data && data.model) || model}) انجام شد.`,
+  };
+}
+
+async function transcribeWithVajLabsAsync(file, cfg, fetchFn, opts, started) {
+  const model = cfg.vajlabsModel || VAJLABS_ASYNC_MODEL;
+  const headers = { Authorization: `Bearer ${cfg.vajlabsApiKey}` };
+
+  // ۱) آپلود فایل (POST — بدون تکرار خودکار)
+  const form = new FormData();
+  form.append('file', new Blob([fs.readFileSync(file)]), path.basename(file));
+  const uploadRes = await fetchFn(`${cfg.vajlabsBaseUrl}/files`, { method: 'POST', headers, body: form });
+  const uploadData = await readJsonSafe(uploadRes);
+  if (!uploadRes.ok) return vajlabsHttpFailure(cfg, model, uploadRes, uploadData, 'آپلود فایل ماهور');
+  const fileId = uploadData && (uploadData.id || uploadData.file_id);
+  if (!fileId) return vajlabsFailure(cfg, model, 'رونویسی با واج‌لبز (ماهور Async) ناموفق بود: شناسهٔ فایل آپلودشده در پاسخ نبود.');
+
+  // ۲) ساخت کار رونویسی؛ context از عنوان/کپشن برای اسم ابزارها و اصطلاح‌ها
+  const context = [opts.contextTitle, opts.contextCaption]
+    .filter((v) => v && String(v).trim())
+    .map((v) => String(v).trim()).join('\n').slice(0, 4000);
+  const payload = { file_id: fileId, model, language_hints: ['fa', 'en'] };
+  if (context) payload.context = context;
+  if (opts.clientReferenceId) payload.client_reference_id = String(opts.clientReferenceId).slice(0, 200);
+  const createRes = await fetchFn(`${cfg.vajlabsBaseUrl}/transcriptions`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const createData = await readJsonSafe(createRes);
+  if (!createRes.ok) return vajlabsHttpFailure(cfg, model, createRes, createData, 'ساخت کار ماهور');
+  const jobId = createData && (createData.id || createData.transcription_id || createData.job_id);
+  if (!jobId) return vajlabsFailure(cfg, model, 'رونویسی با واج‌لبز (ماهور Async) ناموفق بود: شناسهٔ کار در پاسخ نبود.');
+
+  // ۳) polling وضعیت تا completed/failed یا سقف زمانی؛ خطای گذرای GET
+  // (شبکه/۵xx/۴۲۹) کار را خراب نمی‌کند و تا سقف زمانی ادامه می‌یابد.
+  const deadline = Date.now() + cfg.vajlabsPollTimeoutMs;
+  let lastTransient = '';
+  for (;;) {
+    let data = null;
+    try {
+      const res = await fetchFn(`${cfg.vajlabsBaseUrl}/transcriptions/${encodeURIComponent(jobId)}`, {
+        method: 'GET', headers,
+      });
+      data = await readJsonSafe(res);
+      if (!res.ok) {
+        if (res.status === 429 || res.status >= 500) {
+          lastTransient = `HTTP ${res.status}`;
+        } else {
+          return vajlabsHttpFailure(cfg, model, res, data, 'پیگیری کار ماهور');
+        }
+      }
+    } catch (e) {
+      lastTransient = String((e && e.message) || e);
+    }
+    const status = String((data && data.status) || '').toLowerCase();
+    if (status === 'completed') {
+      const t = (data && data.transcript) || {};
+      const transcript = String(t.text || data.text || '').trim();
+      if (!transcript) return { ok: false, status: 'empty', provider: 'vajlabs', model, providerJobId: jobId, message: 'خروجی واج‌لبز (ماهور) خالی بود.' };
+      const segments = Array.isArray(t.segments) ? t.segments : [];
+      const tokens = segments.flatMap((s) => (s && (s.tokens || s.words)) || []);
+      const durationMs = data.audio_duration_ms != null ? data.audio_duration_ms
+        : (t.audio_duration_ms != null ? t.audio_duration_ms : null);
+      return {
+        ok: true, status: 'transcribed', provider: 'vajlabs', model: (data && data.model) || model,
+        transcript, segments, tokens, words: vajlabsWordsFromTokens(tokens),
+        language: t.language || 'fa',
+        audioSeconds: durationMs != null ? Number(durationMs) / 1000 : null,
+        elapsedMs: Date.now() - started,
+        providerJobId: jobId,
+        message: `رونویسی با واج‌لبز ماهور Async (${(data && data.model) || model}) انجام شد.`,
+      };
+    }
+    if (status === 'failed') {
+      const { code, message } = vajlabsErrorInfo(data);
+      const detail = [code, message].filter(Boolean).join(' — ').slice(0, 300);
+      return { ...vajlabsFailure(cfg, model,
+        `کار رونویسی واج‌لبز (ماهور Async) ناموفق شد${detail ? ': ' + detail : '.'}`),
+        providerJobId: jobId };
+    }
+    if (Date.now() >= deadline) {
+      return { ...vajlabsFailure(cfg, model,
+        `رونویسی با واج‌لبز (ماهور Async) در سقف زمانی ${Math.round(cfg.vajlabsPollTimeoutMs / 1000)} ثانیه تمام نشد (کار ${jobId} هنوز ${status || 'نامشخص'} است${lastTransient ? '؛ آخرین خطای گذرا: ' + lastTransient.slice(0, 200) : ''}).`),
+        providerJobId: jobId };
+    }
+    await new Promise((resolve) => setTimeout(resolve, cfg.vajlabsPollIntervalMs));
+  }
+}
+
+async function transcribeWithVajLabs(file, cfg, fetchFn = fetch, opts = {}) {
+  const started = Date.now();
+  const useAsync = vajlabsUseAsync(cfg, file, opts);
+  const model = cfg.vajlabsModel || (useAsync ? VAJLABS_ASYNC_MODEL : VAJLABS_SYNC_MODEL);
+  try {
+    return useAsync
+      ? await transcribeWithVajLabsAsync(file, cfg, fetchFn, opts, started)
+      : await transcribeWithVajLabsSync(file, cfg, fetchFn, opts, started);
+  } catch (e) {
+    return vajlabsFailure(cfg, model,
+      `رونویسی با واج‌لبز (${useAsync ? 'ماهور Async' : 'شور Sync'}) ناموفق بود: ${(e && e.message) || e}`);
+  }
+}
+
 /** رونویسی یک فایل با ارائه‌دهندهٔ تنظیم‌شده. هرگز موفقیت جعل نمی‌کند. */
 async function transcribeFile(file, env = process.env, fetchFn = fetch, opts = {}) {
   const cfg = transcribeConfig(env);
   if (cfg.provider === 'none') {
     return { ok: false, status: 'needs_transcript_no_provider', provider: 'none',
-      message: 'رونویسی لازم است ولی ارائه‌دهنده‌ای تنظیم نیست (TRANSCRIBE_PROVIDER). متن موجود تحلیل شد؛ برای رونویسی، tinyasr/nvidia/groq/local را در .env تنظیم کن یا ترنسکریپت را دستی بچسبان.' };
+      message: 'رونویسی لازم است ولی ارائه‌دهنده‌ای تنظیم نیست (TRANSCRIBE_PROVIDER). متن موجود تحلیل شد؛ برای رونویسی، tinyasr/vajlabs/nvidia/groq/local را در .env تنظیم کن یا ترنسکریپت را دستی بچسبان.' };
   }
   if (!cfg.configured) {
     return { ok: false, status: 'needs_transcript_no_provider', provider: cfg.provider,
       message: cfg.provider === 'tinyasr'
         ? 'ارائه‌دهندهٔ TinyASR ناقص تنظیم شده: TINYASR_MODEL و TINYASR_VAD لازم‌اند (در Docker آماده‌اند).'
-        : cfg.provider === 'nvidia'
-          ? 'ارائه‌دهندهٔ انویدیا ناقص تنظیم شده: TRANSCRIBE_API_KEY و NVIDIA_ASR_URL (آدرس کامل endpoint مدل ASR از صفحهٔ مدل در build.nvidia.com) هر دو لازم‌اند.'
-          : `ارائه‌دهندهٔ ${cfg.provider} ناقص تنظیم شده: TRANSCRIBE_API_KEY لازم است.` };
+        : cfg.provider === 'vajlabs'
+          ? 'ارائه‌دهندهٔ واج‌لبز ناقص تنظیم شده: VAJLABS_API_KEY در .env سمت سرور لازم است (کلید را فقط همان‌جا بگذار، نه در چت یا گیت).'
+          : cfg.provider === 'nvidia'
+            ? 'ارائه‌دهندهٔ انویدیا ناقص تنظیم شده: TRANSCRIBE_API_KEY و NVIDIA_ASR_URL (آدرس کامل endpoint مدل ASR از صفحهٔ مدل در build.nvidia.com) هر دو لازم‌اند.'
+            : `ارائه‌دهندهٔ ${cfg.provider} ناقص تنظیم شده: TRANSCRIBE_API_KEY لازم است.` };
   }
   if (!file || !fs.existsSync(file)) {
     return { ok: false, status: 'no_file', provider: cfg.provider, message: 'فایل مدیا برای رونویسی در دسترس نیست (دانلود انجام نشده یا ناموفق بوده).' };
   }
   if (cfg.provider === 'tinyasr') return transcribeWithTinyAsr(file, cfg, opts);
+  if (cfg.provider === 'vajlabs') return transcribeWithVajLabs(file, cfg, fetchFn, opts);
   if (cfg.provider === 'local') {
     const r = await transcribeLocal(file, env);
     return { ...r, provider: 'local', model: env.WHISPER_MODEL || 'small' };
@@ -276,6 +483,7 @@ async function ensureTranscript(item, { env = process.env, fetchFn = fetch, down
   const r = await transcribeFn(file, env, fetchFn, {
     contextTitle: item.title || '',
     contextCaption: [item.caption, item.rawText, item.leadMagnet && item.leadMagnet.dmText].filter(Boolean).join('\n'),
+    durationSeconds: item.durationSeconds || item.mediaDurationSeconds || undefined,
   });
   if (!r.ok) {
     return { item, transcriptStatus: r.status, transcriptReason: r.message };
@@ -299,5 +507,5 @@ const STATUS_FA = {
 
 module.exports = {
   collectExistingText, assessOffline, assessSufficiency,
-  transcribeConfig, transcribeFile, transcribeWithTinyAsr, ensureTranscript, hasMedia, STATUS_FA,
+  transcribeConfig, transcribeFile, transcribeWithTinyAsr, transcribeWithVajLabs, vajlabsUseAsync, ensureTranscript, hasMedia, STATUS_FA,
 };
