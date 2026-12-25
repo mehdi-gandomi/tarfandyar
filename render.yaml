@@ -1,0 +1,38 @@
+# استقرار یک‌کلیکی روی Render (Blueprint)
+# هشدار: پلن رایگان Render فایل‌سیستم موقت دارد و دیسک پایدار ندارد؛
+# دادهٔ JSON با خواب/ری‌استارت سرویس از بین می‌رود. برای تست وبهوک خوب است،
+# برای دادهٔ واقعی از گزینهٔ دارای volume (مثل Railway) یا هاست پولی استفاده کن.
+# جزئیات: docs/free-hosting.md
+services:
+  - type: web
+    name: tarfandyar
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      # secretها را هنگام ساخت سرویس در داشبورد Render وارد کن؛ در گیت نیستند.
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        sync: false
+      - key: TELEGRAM_ALLOWED_USER_IDS
+        sync: false
+      - key: LLM_API_KEY
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: PANEL_URL
+        sync: false
+      # پیش‌فرض‌های غیرمحرمانه (قابل تغییر در داشبورد)
+      - key: LLM_BASE_URL
+        value: https://api.avalai.ir/v1
+      - key: LLM_MODEL
+        value: deepseek-flash
+      - key: DATA_FILE
+        value: /tmp/tarfandyar-db.json
+      - key: SEED_DEMO
+        value: "0"
