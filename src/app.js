@@ -1,0 +1,228 @@
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { Store } = require('./store');
+const { analyzeOffline, extractLinks, extractHashtags } = require('./analyzer');
+const { analyzeWithLlm, llmConfigured, llmConfig } = require('./llm');
+const { draftFromItems, draftToMarkdownFile } = require('./blog');
+const { parseTelegramUpdate, parseInstagramWebhook } = require('./webhooks');
+const { toolStatus, fetchMedia, transcribe } = require('./media');
+
+const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
+
+function loadEnvFile(file) {
+  try {
+    for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/i);
+      if (m && !(m[1] in process.env)) process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+    }
+  } catch { /* .env اختیاری است */ }
+}
+
+function createApp(opts = {}) {
+  const env = opts.env || process.env;
+  const dataFile = opts.dataFile || env.DATA_FILE || path.join(__dirname, '..', 'data', 'db.json');
+  const store = new Store(dataFile, { seed: env.SEED_DEMO !== '0' });
+
+  async function analyzeAndSave(item) {
+    let analysis;
+    try { analysis = await analyzeWithLlm(item, env); }
+    catch (e) {
+      analysis = analyzeOffline(item);
+      analysis.llmError = String(e.message || e);
+    }
+    const patch = { analysis, category: analysis.category, tags: analysis.tags,
+      links: [...new Set([...(item.links || []), ...(analysis.links || [])])] };
+    if (!item.title) patch.title = analysis.title;
+    return store.updateItem(item.id, patch);
+  }
+
+  function sendJson(res, code, obj) {
+    const body = JSON.stringify(obj);
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(body);
+  }
+  function readBody(req) {
+    return new Promise((resolve, reject) => {
+      let data = '';
+      req.on('data', c => { data += c; if (data.length > 2e6) req.destroy(); });
+      req.on('end', () => {
+        if (!data) return resolve({});
+        try { resolve(JSON.parse(data)); } catch { reject(new Error('JSON نامعتبر')); }
+      });
+      req.on('error', reject);
+    });
+  }
+  function authed(req) {
+    if (!env.ADMIN_TOKEN) return true;
+    const h = req.headers.authorization || '';
+    return h === `Bearer ${env.ADMIN_TOKEN}` || req.headers['x-admin-token'] === env.ADMIN_TOKEN;
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    const p = url.pathname;
+    try {
+      // --- وبهوک‌ها (سکرت خودشان را دارند) ---
+      if (p === '/webhooks/telegram' && req.method === 'POST') {
+        if (env.TELEGRAM_WEBHOOK_SECRET &&
+            req.headers['x-telegram-bot-api-secret-token'] !== env.TELEGRAM_WEBHOOK_SECRET)
+          return sendJson(res, 401, { ok: false, error: 'secret نامعتبر' });
+        const input = parseTelegramUpdate(await readBody(req));
+        if (!input) return sendJson(res, 200, { ok: true, ignored: true });
+        const { item, duplicate } = store.createItem(input);
+        if (!duplicate) await analyzeAndSave(item);
+        return sendJson(res, 200, { ok: true, id: item.id, duplicate });
+      }
+      if (p === '/webhooks/instagram' && req.method === 'GET') {
+        const mode = url.searchParams.get('hub.mode');
+        const token = url.searchParams.get('hub.verify_token');
+        const challenge = url.searchParams.get('hub.challenge');
+        if (mode === 'subscribe' && env.INSTAGRAM_VERIFY_TOKEN && token === env.INSTAGRAM_VERIFY_TOKEN) {
+          res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end(challenge || '');
+        }
+        return sendJson(res, 403, { ok: false, error: 'verify token نامعتبر یا تنظیم نشده' });
+      }
+      if (p === '/webhooks/instagram' && req.method === 'POST') {
+        const inputs = parseInstagramWebhook(await readBody(req));
+        const results = [];
+        for (const input of inputs) {
+          delete input._senderId;
+          const { item, duplicate } = store.createItem(input);
+          if (!duplicate) await analyzeAndSave(item);
+          results.push({ id: item.id, duplicate });
+        }
+        return sendJson(res, 200, { ok: true, results });
+      }
+
+      // --- API ---
+      if (p.startsWith('/api/')) {
+        if (p === '/api/health') return sendJson(res, 200, { ok: true, app: 'tarfandyar' });
+        if (!authed(req)) return sendJson(res, 401, { ok: false, error: 'توکن مدیر لازم است (ADMIN_TOKEN)' });
+
+        if (p === '/api/status' && req.method === 'GET') {
+          const cfg = llmConfig(env);
+          return sendJson(res, 200, {
+            ok: true,
+            llm: { configured: llmConfigured(env), baseUrl: cfg.baseUrl || null, model: cfg.model || null, visionModel: cfg.visionModel || null, mode: llmConfigured(env) ? 'llm' : 'offline' },
+            telegram: { configured: !!env.TELEGRAM_BOT_TOKEN, webhookSecret: !!env.TELEGRAM_WEBHOOK_SECRET },
+            instagram: { verifyToken: !!env.INSTAGRAM_VERIFY_TOKEN, accessToken: !!env.INSTAGRAM_ACCESS_TOKEN },
+            adminProtected: !!env.ADMIN_TOKEN,
+            tools: await toolStatus(env),
+          });
+        }
+        if (p === '/api/stats' && req.method === 'GET') return sendJson(res, 200, { ok: true, stats: store.stats() });
+        if (p === '/api/reset' && req.method === 'POST') {
+          const body = await readBody(req);
+          store.reset(body.seed !== false);
+          return sendJson(res, 200, { ok: true });
+        }
+        if (p === '/api/items' && req.method === 'GET') {
+          const q = Object.fromEntries(url.searchParams);
+          return sendJson(res, 200, { ok: true, items: store.listItems(q) });
+        }
+        if (p === '/api/items' && req.method === 'POST') {
+          const body = await readBody(req);
+          const text = [body.caption, body.transcript, body.rawText].filter(Boolean).join('\n');
+          if (!body.sourceUrl && !text.trim()) return sendJson(res, 400, { ok: false, error: 'لینک یا متن لازم است' });
+          const input = {
+            sourceType: body.sourceType || (body.leadMagnet ? 'dm' : 'manual'),
+            sourceUrl: body.sourceUrl || extractLinks(text).find(l => /instagram\.com\/(reel|p)\//.test(l)) || '',
+            author: body.author || '', title: body.title || '',
+            caption: body.caption || '', transcript: body.transcript || '', rawText: body.rawText || '',
+            mediaType: body.mediaType || 'unknown',
+            links: extractLinks(text), tags: extractHashtags(text),
+            leadMagnet: body.leadMagnet || null,
+          };
+          const { item, duplicate } = store.createItem(input);
+          const saved = duplicate ? item : await analyzeAndSave(item);
+          return sendJson(res, duplicate ? 200 : 201, { ok: true, item: saved, duplicate });
+        }
+        const itemMatch = p.match(/^\/api\/items\/([^/]+)(\/([a-z-]+))?$/);
+        if (itemMatch) {
+          const item = store.getItem(itemMatch[1]);
+          if (!item) return sendJson(res, 404, { ok: false, error: 'آیتم پیدا نشد' });
+          const action = itemMatch[3];
+          if (!action && req.method === 'GET') return sendJson(res, 200, { ok: true, item });
+          if (!action && req.method === 'PATCH') {
+            try { return sendJson(res, 200, { ok: true, item: store.updateItem(item.id, await readBody(req)) }); }
+            catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+          }
+          if (!action && req.method === 'DELETE') { store.deleteItem(item.id); return sendJson(res, 200, { ok: true }); }
+          if (action === 'reanalyze' && req.method === 'POST') return sendJson(res, 200, { ok: true, item: await analyzeAndSave(item) });
+          if (action === 'lead-magnet' && req.method === 'POST') {
+            const body = await readBody(req);
+            const dmText = body.dmText || '';
+            const links = extractLinks(dmText);
+            const updated = store.updateItem(item.id, {
+              leadMagnet: { keyword: body.keyword || '', dmText, links },
+              links: [...new Set([...(item.links || []), ...links])],
+            });
+            return sendJson(res, 200, { ok: true, item: await analyzeAndSave(updated) });
+          }
+          if (action === 'fetch-media' && req.method === 'POST') {
+            const dir = path.join(path.dirname(dataFile), 'media');
+            const result = await fetchMedia(item, env, dir);
+            store.updateItem(item.id, { mediaStatus: result.status });
+            return sendJson(res, result.ok ? 200 : 501, { ok: result.ok, ...result });
+          }
+          if (action === 'transcribe' && req.method === 'POST') {
+            const dir = path.join(path.dirname(dataFile), 'media');
+            const file = fs.existsSync(dir) ? fs.readdirSync(dir).find(f => f.startsWith(item.id + '.') && !f.endsWith('.txt')) : null;
+            const result = await transcribe(file ? path.join(dir, file) : '', env);
+            if (result.ok) {
+              const updated = store.updateItem(item.id, { transcript: result.transcript, mediaStatus: 'transcribed' });
+              return sendJson(res, 200, { ok: true, item: await analyzeAndSave(updated), message: result.message });
+            }
+            store.updateItem(item.id, { mediaStatus: result.status });
+            return sendJson(res, 501, { ok: false, ...result });
+          }
+        }
+        if (p === '/api/drafts' && req.method === 'GET') return sendJson(res, 200, { ok: true, drafts: store.data.drafts });
+        if (p === '/api/drafts' && req.method === 'POST') {
+          const body = await readBody(req);
+          const items = (body.itemIds || []).map(id => store.getItem(id)).filter(Boolean);
+          if (!items.length) return sendJson(res, 400, { ok: false, error: 'آیتم معتبر انتخاب نشده' });
+          const draft = store.createDraft(draftFromItems(items));
+          items.forEach(i => store.updateItem(i.id, { publishStatus: 'draft' }));
+          return sendJson(res, 201, { ok: true, draft });
+        }
+        const draftMatch = p.match(/^\/api\/drafts\/([^/]+)(\/export\.md)?$/);
+        if (draftMatch) {
+          const draft = store.getDraft(draftMatch[1]);
+          if (!draft) return sendJson(res, 404, { ok: false, error: 'پیش‌نویس پیدا نشد' });
+          if (draftMatch[2] && req.method === 'GET') {
+            res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8',
+              'Content-Disposition': `attachment; filename="${draft.slug}.md"` });
+            return res.end(draftToMarkdownFile(draft));
+          }
+          if (req.method === 'PATCH') {
+            const body = await readBody(req);
+            const updated = store.updateDraft(draft.id, body);
+            if (body.status === 'published')
+              (updated.itemIds || []).forEach(id => store.getItem(id) && store.updateItem(id, { publishStatus: 'published' }));
+            return sendJson(res, 200, { ok: true, draft: updated });
+          }
+          if (req.method === 'DELETE') { store.deleteDraft(draft.id); return sendJson(res, 200, { ok: true }); }
+        }
+        return sendJson(res, 404, { ok: false, error: 'مسیر پیدا نشد' });
+      }
+
+      // --- فایل‌های استاتیک ---
+      const filePath = path.join(PUBLIC_DIR, p === '/' ? 'index.html' : p.replace(/^\//, ''));
+      if (!filePath.startsWith(PUBLIC_DIR) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('پیدا نشد');
+      }
+      res.writeHead(200, { 'Content-Type': MIME[path.extname(filePath)] || 'application/octet-stream' });
+      return res.end(fs.readFileSync(filePath));
+    } catch (e) {
+      return sendJson(res, 500, { ok: false, error: String(e.message || e) });
+    }
+  });
+
+  return { server, store };
+}
+
+module.exports = { createApp, loadEnvFile };
