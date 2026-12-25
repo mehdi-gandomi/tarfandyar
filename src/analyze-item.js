@@ -11,10 +11,11 @@ const { ensureTranscript } = require('./transcribe');
 function createAnalyzeAndSave(store, env = process.env, opts = {}) {
   return async function analyzeAndSave(item, callOpts = {}) {
     const merged = { ...opts, ...callOpts };
-    const gate = await ensureTranscript(item, { env, ...merged });
+    const effectiveEnv = merged.getEnv ? merged.getEnv() : env;
+    const gate = await ensureTranscript(item, { ...merged, env: effectiveEnv });
     const effective = gate.item;
     let analysis;
-    try { analysis = await analyzeWithLlm(effective, env, merged.fetchFn); }
+    try { analysis = await analyzeWithLlm(effective, effectiveEnv, merged.fetchFn); }
     catch (e) {
       analysis = analyzeOffline(effective);
       analysis.llmError = String(e.message || e);

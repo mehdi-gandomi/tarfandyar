@@ -112,7 +112,49 @@
 
   <!-- تنظیمات -->
   <section id="view-settings" class="view">
-    <div class="section-head big"><div><h2>تنظیمات و وضعیت اتصال‌ها</h2><p>همه‌چیز از فایل <code>.env</code> روی سیستم/سرور خودت خوانده می‌شود؛ هیچ کلیدی در مرورگر یا چت نیست.</p></div></div>
+    <div class="section-head big"><div><h2>تنظیمات و وضعیت اتصال‌ها</h2><p>LLMها را همین‌جا مدیریت کن؛ کلیدها رمزگذاری‌شده روی سیستم/سرور خودت می‌مانند و به مرورگر برگردانده نمی‌شوند. تنظیمات <code>.env</code> هم به‌عنوان fallback باقی می‌ماند.</p></div></div>
+
+    <div class="card-surface llm-manager" id="llmManager">
+      <div class="llm-head">
+        <div>
+          <h3>مدیریت LLMها</h3>
+          <p id="llmEffective">در حال خواندن تنظیمات مدل…</p>
+        </div>
+        <button class="btn ghost" id="llmUseEnv" type="button">استفاده از تنظیمات .env</button>
+      </div>
+      <div class="llm-layout">
+        <div>
+          <div class="llm-profile-list" id="llmProfileList"></div>
+          <p class="hint">پروفایل فعال برای تحلیل پنل، تلگرام و اینستاگرام استفاده می‌شود و بدون ری‌استارت عوض می‌شود. اگر پروفایل فعال کلید نداشته باشد، تنظیمات .env و بعد تحلیل آفلاین استفاده می‌شود.</p>
+        </div>
+        <form id="llmForm" class="llm-form">
+          <input type="hidden" id="llmProfileId">
+          <div class="grid2">
+            <label>ارائه‌دهنده<select id="llmProvider"></select></label>
+            <label>نام پروفایل<input id="llmName" placeholder="مثلاً AvalAI ارزان"></label>
+          </div>
+          <label>آدرس پایهٔ API<input id="llmBaseUrl" dir="ltr" placeholder="https://api.avalai.ir/v1" required></label>
+          <div class="grid2">
+            <label>مدل اصلی<input id="llmModel" dir="ltr" placeholder="deepseek-flash" required></label>
+            <label>مدل Vision (اختیاری)<input id="llmVisionModel" dir="ltr" placeholder=""></label>
+          </div>
+          <label>کلید API<input id="llmApiKey" type="password" dir="ltr" autocomplete="new-password" placeholder="برای ویرایش، خالی یعنی کلید قبلی بماند"></label>
+          <div class="grid2">
+            <label>قیمت ورودی / ۱M توکن ($)<input id="llmInputPrice" type="number" min="0" step="0.0001" dir="ltr"></label>
+            <label>قیمت خروجی / ۱M توکن ($)<input id="llmOutputPrice" type="number" min="0" step="0.0001" dir="ltr"></label>
+          </div>
+          <label class="check"><input type="checkbox" id="llmActivate" checked> بعد از ذخیره، پروفایل فعال شود</label>
+          <label class="check" id="llmClearKeyWrap" hidden><input type="checkbox" id="llmClearKey"> کلید ذخیره‌شده حذف شود</label>
+          <p class="hint" id="llmPresetNote"></p>
+          <p class="hint" id="llmTestResult" aria-live="polite"></p>
+          <div class="row">
+            <button class="btn primary" type="submit" id="llmSave">ذخیرهٔ پروفایل</button>
+            <button class="btn ghost" type="button" id="llmTest">تست اتصال</button>
+            <button class="btn ghost" type="button" id="llmCancel" hidden>لغو ویرایش</button>
+          </div>
+        </form>
+      </div>
+    </div>
     <div class="settings-grid" id="settingsGrid"></div>
     <div class="card-surface danger-zone">
       <h3>دادهٔ دمو</h3>
@@ -153,7 +195,7 @@
         <label>متن دایرکت دریافتی<textarea name="dmText" rows="5" placeholder="متن دایرکتی که بعد از کامنت برایت آمد را اینجا بچسبان؛ لینک‌هایش خودکار استخراج می‌شوند…"></textarea></label>
         <label>لینک پست اصلی (اختیاری)<input name="dmSourceUrl" type="url" placeholder="https://www.instagram.com/reel/…" dir="ltr"></label>
       </div>
-      <p class="hint">بدون کلید LLM هم تحلیل آفلاین انجام می‌شود؛ با کلید AvalAI در <code>.env</code> تحلیل عمیق‌تر می‌شود.</p>
+      <p class="hint">بدون کلید LLM هم تحلیل آفلاین انجام می‌شود؛ با پروفایل فعال LLM در تنظیمات، تحلیل عمیق‌تر می‌شود.</p>
       <button class="btn primary big full" type="submit" id="addSubmit">ذخیره و تحلیل کن</button>
     </form>
   </div>

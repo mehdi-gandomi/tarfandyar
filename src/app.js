@@ -1,12 +1,13 @@
 'use strict';
 const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { Store, withReview } = require('./store');
 const { extractLinks, extractHashtags } = require('./analyzer');
 const { createAnalyzeAndSave } = require('./analyze-item');
 const { createTelegramHandler, allowedUserIds: telegramAllowedIds } = require('./telegram');
-const { analyzeWithLlm, llmConfigured, llmConfig } = require('./llm');
+const { publicLlmSettings, resolveLlmEnv, testLlmConnection, decryptApiKey } = require('./llm-profiles');
 const { draftFromItems, draftToMarkdownFile } = require('./blog');
 const { parseInstagramWebhook } = require('./webhooks');
 const { allowedSenderIds, isSenderAllowed, replyEnabled, sendInstagramReply } = require('./instagram');
@@ -25,17 +26,34 @@ function loadEnvFile(file) {
   } catch { /* .env اختیاری است */ }
 }
 
+function llmSettingsSecret(env, dataFile) {
+  if (env.LLM_SETTINGS_SECRET) return env.LLM_SETTINGS_SECRET;
+  const secretFile = path.join(path.dirname(dataFile), '.llm-settings-secret');
+  try {
+    const existing = fs.readFileSync(secretFile, 'utf8').trim();
+    if (existing) return existing;
+  } catch { /* ساخته می‌شود */ }
+  const secret = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.mkdirSync(path.dirname(secretFile), { recursive: true });
+    fs.writeFileSync(secretFile, secret, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    return secret;
+  } catch {
+    try { return fs.readFileSync(secretFile, 'utf8').trim() || secret; } catch { return secret; }
+  }
+}
+
 function createApp(opts = {}) {
   const env = opts.env || process.env;
   const dataFile = opts.dataFile || env.DATA_FILE || path.join(__dirname, '..', 'data', 'db.json');
-  const store = new Store(dataFile, { seed: env.SEED_DEMO !== '0' });
+  const store = new Store(dataFile, { seed: env.SEED_DEMO !== '0', llmSecret: llmSettingsSecret(env, dataFile) });
   const fetchFn = opts.fetchFn || fetch;
   const logger = opts.logger || console;
   // آخرین IGSID دیده‌شده، فقط برای اینکه مهدی شناسهٔ خودش را برای allowlist پیدا کند.
   // متن پیام و توکن هرگز لاگ نمی‌شوند؛ این مقدار فقط در /api/status (پشت ADMIN_TOKEN) دیده می‌شود.
   let lastInstagramSenderId = '';
 
-  const analyzeAndSave = createAnalyzeAndSave(store, env, { fetchFn, downloadDir: path.join(path.dirname(dataFile), 'media') });
+  const analyzeAndSave = createAnalyzeAndSave(store, env, { fetchFn, downloadDir: path.join(path.dirname(dataFile), 'media'), getEnv: () => resolveLlmEnv(store, env) });
   const handleTelegramUpdate = createTelegramHandler({ store, env, fetchFn, analyzeAndSave, logger });
 
   function sendJson(res, code, obj) {
@@ -53,6 +71,12 @@ function createApp(opts = {}) {
       });
       req.on('error', reject);
     });
+  }
+  function llmSettingsAllowed(req) {
+    if (env.ADMIN_TOKEN) return authed(req);
+    if (env.ALLOW_PANEL_LLM_SETTINGS === '1') return true;
+    const remote = String(req.socket && req.socket.remoteAddress || '');
+    return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote);
   }
   function authed(req) {
     if (!env.ADMIN_TOKEN) return true;
@@ -122,10 +146,10 @@ function createApp(opts = {}) {
         if (!authed(req)) return sendJson(res, 401, { ok: false, error: 'توکن مدیر لازم است (ADMIN_TOKEN)' });
 
         if (p === '/api/status' && req.method === 'GET') {
-          const cfg = llmConfig(env);
+          const llmSettings = publicLlmSettings(store, env);
           return sendJson(res, 200, {
             ok: true,
-            llm: { configured: llmConfigured(env), baseUrl: cfg.baseUrl || null, model: cfg.model || null, visionModel: cfg.visionModel || null, mode: llmConfigured(env) ? 'llm' : 'offline' },
+            llm: { ...llmSettings.effective, mode: llmSettings.effective.configured ? 'llm' : 'offline', profileCount: llmSettings.profiles.length },
             telegram: {
               configured: !!env.TELEGRAM_BOT_TOKEN,
               webhookSecret: !!env.TELEGRAM_WEBHOOK_SECRET,
@@ -145,6 +169,69 @@ function createApp(opts = {}) {
             adminProtected: !!env.ADMIN_TOKEN,
             tools: await toolStatus(env),
           });
+        }
+        if (p.startsWith('/api/llm/')) {
+          if (!llmSettingsAllowed(req)) {
+            return sendJson(res, 403, { ok: false, error: 'مدیریت LLM از پنل روی سرور عمومی فقط با ADMIN_TOKEN مجاز است.' });
+          }
+          const settingsPayload = () => ({ ok: true, ...publicLlmSettings(store, env) });
+          if (p === '/api/llm/settings' && req.method === 'GET') return sendJson(res, 200, settingsPayload());
+          if (p === '/api/llm/profiles' && req.method === 'POST') {
+            try {
+              const profile = store.saveLlmProfile(await readBody(req));
+              return sendJson(res, 201, { ...settingsPayload(), profileId: profile.id });
+            } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+          }
+          if (p === '/api/llm/active' && req.method === 'POST') {
+            const body = await readBody(req);
+            if (!store.setActiveLlmProfile(body.profileId || null)) {
+              return sendJson(res, 404, { ok: false, error: 'پروفایل LLM پیدا نشد' });
+            }
+            return sendJson(res, 200, settingsPayload());
+          }
+          if (p === '/api/llm/test' && req.method === 'POST') {
+            const body = await readBody(req);
+            let apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+            if (!apiKey && body.profileId) {
+              const existing = store.getLlmSettings().profiles.find(x => x.id === body.profileId);
+              if (existing) apiKey = decryptApiKey(existing.apiKeyCipher, store.llmSecret);
+            }
+            try {
+              const result = await testLlmConnection({ baseUrl: body.baseUrl, model: body.model, apiKey }, fetchFn);
+              return sendJson(res, 200, { ok: true, result });
+            } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+          }
+          const llmMatch = p.match(/^\/api\/llm\/profiles\/([^/]+)(\/(activate|test))?$/);
+          if (llmMatch) {
+            const profileId = decodeURIComponent(llmMatch[1]);
+            const action = llmMatch[3];
+            if (!action && req.method === 'PATCH') {
+              try {
+                const profile = store.saveLlmProfile(await readBody(req), profileId);
+                if (!profile) return sendJson(res, 404, { ok: false, error: 'پروفایل LLM پیدا نشد' });
+                return sendJson(res, 200, { ...settingsPayload(), profileId: profile.id });
+              } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+            }
+            if (!action && req.method === 'DELETE') {
+              if (!store.deleteLlmProfile(profileId)) return sendJson(res, 404, { ok: false, error: 'پروفایل LLM پیدا نشد' });
+              return sendJson(res, 200, settingsPayload());
+            }
+            if (action === 'activate' && req.method === 'POST') {
+              if (!store.setActiveLlmProfile(profileId)) return sendJson(res, 404, { ok: false, error: 'پروفایل LLM پیدا نشد' });
+              return sendJson(res, 200, settingsPayload());
+            }
+            if (action === 'test' && req.method === 'POST') {
+              const profile = store.getLlmSettings().profiles.find(x => x.id === profileId);
+              if (!profile) return sendJson(res, 404, { ok: false, error: 'پروفایل LLM پیدا نشد' });
+              const result = await testLlmConnection({
+                baseUrl: profile.baseUrl, model: profile.model,
+                apiKey: decryptApiKey(profile.apiKeyCipher, store.llmSecret),
+              }, fetchFn);
+              store.recordLlmTest(profileId, result);
+              return sendJson(res, 200, { ...settingsPayload(), result });
+            }
+          }
+          return sendJson(res, 404, { ok: false, error: 'مسیر مدیریت LLM پیدا نشد' });
         }
         if (p === '/api/stats' && req.method === 'GET') return sendJson(res, 200, { ok: true, stats: store.stats() });
         if (p === '/api/reset' && req.method === 'POST') {

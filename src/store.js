@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { seedItems } = require('./seed');
+const { normalizeProfileInput, encryptApiKey } = require('./llm-profiles');
 
 function id(prefix) { return prefix + '_' + crypto.randomBytes(6).toString('hex'); }
 function now() { return new Date().toISOString(); }
@@ -45,10 +46,23 @@ function needsReview(item) {
 }
 function withReview(item) { return item ? { ...item, needsReview: needsReview(item) } : item; }
 
+function normalizeData(parsed) {
+  const settings = parsed && parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {};
+  return {
+    items: Array.isArray(parsed.items) ? parsed.items : [],
+    drafts: Array.isArray(parsed.drafts) ? parsed.drafts : [],
+    settings: {
+      llmProfiles: Array.isArray(settings.llmProfiles) ? settings.llmProfiles : [],
+      activeLlmProfileId: settings.activeLlmProfileId || null,
+    },
+  };
+}
+
 class Store {
   constructor(file, opts = {}) {
     this.file = file;
-    this.data = { items: [], drafts: [] };
+    this.data = { items: [], drafts: [], settings: { llmProfiles: [], activeLlmProfileId: null } };
+    this.llmSecret = opts.llmSecret || '';
     this._mtimeMs = 0;
     this.load(opts.seed !== false);
   }
@@ -57,7 +71,7 @@ class Store {
       if (fs.existsSync(this.file)) {
         const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
         if (parsed && Array.isArray(parsed.items)) {
-          this.data = { items: parsed.items, drafts: Array.isArray(parsed.drafts) ? parsed.drafts : [] };
+          this.data = normalizeData(parsed);
           this._mtimeMs = fs.statSync(this.file).mtimeMs;
           return;
         }
@@ -75,7 +89,7 @@ class Store {
       if (stat.mtimeMs === this._mtimeMs) return false;
       const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (!parsed || !Array.isArray(parsed.items)) return false;
-      this.data = { items: parsed.items, drafts: Array.isArray(parsed.drafts) ? parsed.drafts : [] };
+      this.data = normalizeData(parsed);
       this._mtimeMs = stat.mtimeMs;
       return true;
     } catch { return false; }
@@ -87,7 +101,80 @@ class Store {
     fs.renameSync(tmp, this.file); // نوشتن اتمیک
     try { this._mtimeMs = fs.statSync(this.file).mtimeMs; } catch { /* ignore */ }
   }
-  reset(seed = true) { this.data = { items: seed ? seedItems() : [], drafts: [] }; this.save(); }
+  reset(seed = true) {
+    this.reloadIfChanged();
+    const settings = this.data.settings;
+    this.data = { items: seed ? seedItems() : [], drafts: [], settings };
+    this.save();
+  }
+
+  getLlmSettings() {
+    this.reloadIfChanged();
+    return {
+      profiles: this.data.settings.llmProfiles,
+      activeProfileId: this.data.settings.activeLlmProfileId,
+    };
+  }
+  saveLlmProfile(input = {}, profileId = null) {
+    this.reloadIfChanged();
+    const profiles = this.data.settings.llmProfiles;
+    const existing = profileId ? profiles.find(p => p.id === profileId) : null;
+    if (profileId && !existing) return null;
+    const normalized = normalizeProfileInput(input, existing);
+    const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+    let apiKeyCipher = existing ? existing.apiKeyCipher || null : null;
+    if (input.clearApiKey) apiKeyCipher = null;
+    if (apiKey) apiKeyCipher = encryptApiKey(apiKey, this.llmSecret);
+    const profile = {
+      ...(existing || {}), ...normalized,
+      id: existing ? existing.id : id('llm'),
+      apiKeyCipher,
+      lastTest: existing ? existing.lastTest || null : null,
+      createdAt: existing ? existing.createdAt : now(),
+      updatedAt: now(),
+    };
+    if (existing) profiles[profiles.indexOf(existing)] = profile;
+    else profiles.push(profile);
+    if (input.activate || !this.data.settings.activeLlmProfileId) {
+      this.data.settings.activeLlmProfileId = profile.id;
+    }
+    this.save();
+    return profile;
+  }
+  deleteLlmProfile(profileId) {
+    this.reloadIfChanged();
+    const before = this.data.settings.llmProfiles.length;
+    this.data.settings.llmProfiles = this.data.settings.llmProfiles.filter(p => p.id !== profileId);
+    if (this.data.settings.llmProfiles.length === before) return false;
+    if (this.data.settings.activeLlmProfileId === profileId) {
+      const next = this.data.settings.llmProfiles[0];
+      this.data.settings.activeLlmProfileId = next ? next.id : null;
+    }
+    this.save();
+    return true;
+  }
+  setActiveLlmProfile(profileId) {
+    this.reloadIfChanged();
+    if (profileId && !this.data.settings.llmProfiles.some(p => p.id === profileId)) return false;
+    this.data.settings.activeLlmProfileId = profileId || null;
+    this.save();
+    return true;
+  }
+  recordLlmTest(profileId, result) {
+    this.reloadIfChanged();
+    const profile = this.data.settings.llmProfiles.find(p => p.id === profileId);
+    if (!profile) return null;
+    profile.lastTest = {
+      ok: !!result.ok,
+      at: now(),
+      message: String(result.message || '').slice(0, 300),
+      latencyMs: result.latencyMs || null,
+      method: result.method || null,
+    };
+    profile.updatedAt = now();
+    this.save();
+    return profile;
+  }
 
   createItem(input) {
     this.reloadIfChanged();

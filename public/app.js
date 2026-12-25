@@ -4,7 +4,7 @@ const $$ = s => [...document.querySelectorAll(s)];
 const fa = n => Number(n || 0).toLocaleString('fa-IR');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-let items = [], drafts = [], stats = null, statusInfo = null;
+let items = [], drafts = [], stats = null, statusInfo = null, llmSettings = null;
 let selected = new Set(), activeDraftId = null;
 
 const CATEGORY_META = {
@@ -330,7 +330,7 @@ function renderSettings() {
     <span class="status-dot ${ok ? 'ok' : ''}">${label}</span></div>`;
   $('#settingsGrid').innerHTML = [
     card('grad-purple', 'مدل زبانی (LLM)',
-      s.llm.configured ? `متصل به ${esc(s.llm.baseUrl)} با مدل ${esc(s.llm.model)}` : 'کلیدی تنظیم نشده؛ تحلیل آفلاین فعال است. برای AvalAI در .env مقدارهای LLM_BASE_URL و LLM_API_KEY و LLM_MODEL را بگذار.',
+      s.llm.configured ? `${s.llm.source === 'panel' ? 'پروفایل فعال پنل' : 'تنظیمات .env'}: ${esc(s.llm.profileName || s.llm.baseUrl)} با مدل ${esc(s.llm.model)}` : 'کلیدی تنظیم نشده؛ تحلیل آفلاین فعال است. از بخش مدیریت LLM یک پروفایل بساز یا کلید را در .env بگذار.',
       s.llm.configured, s.llm.configured ? 'تحلیل LLM فعال' : 'حالت آفلاین'),
     card('grad-blue', 'بات تلگرام',
       'لینک یا متن را برای بات بفرست تا مستقیم وارد صندوق شود. توکن و secret در .env است.',
@@ -350,12 +350,104 @@ function renderSettings() {
   ].join('');
 }
 
+function llmPreset() {
+  return llmSettings && llmSettings.presets.find(p => p.id === $('#llmProvider').value);
+}
+function fillLlmForm(profile = null) {
+  const preset = profile
+    ? llmSettings.presets.find(p => p.id === profile.provider)
+    : llmSettings.presets[0];
+  $('#llmProfileId').value = profile ? profile.id : '';
+  $('#llmProvider').value = profile ? profile.provider : preset.id;
+  $('#llmName').value = profile ? profile.name : preset.name;
+  $('#llmBaseUrl').value = profile ? profile.baseUrl : preset.baseUrl;
+  $('#llmModel').value = profile ? profile.model : preset.model;
+  $('#llmVisionModel').value = profile ? profile.visionModel || '' : '';
+  $('#llmApiKey').value = '';
+  $('#llmApiKey').placeholder = profile && profile.hasApiKey
+    ? 'کلید ذخیره شده؛ خالی یعنی همان بماند'
+    : 'کلید API همین ارائه‌دهنده';
+  $('#llmInputPrice').value = profile ? profile.inputPrice : preset.inputPrice;
+  $('#llmOutputPrice').value = profile ? profile.outputPrice : preset.outputPrice;
+  $('#llmActivate').checked = profile ? profile.active : true;
+  $('#llmClearKey').checked = false;
+  $('#llmClearKeyWrap').hidden = !(profile && profile.hasApiKey);
+  $('#llmCancel').hidden = !profile;
+  $('#llmSave').textContent = profile ? 'ذخیرهٔ تغییرات' : 'ذخیرهٔ پروفایل';
+  $('#llmPresetNote').textContent = preset && preset.note ? preset.note : '';
+  $('#llmTestResult').textContent = '';
+}
+function renderLlmManager() {
+  const list = $('#llmProfileList');
+  if (!llmSettings) {
+    $('#llmEffective').textContent = 'مدیریت LLM در دسترس نیست؛ روی سرور عمومی ADMIN_TOKEN لازم است.';
+    list.innerHTML = '';
+    return;
+  }
+  const eff = llmSettings.effective;
+  $('#llmEffective').textContent = eff.configured
+    ? `فعال: ${eff.profileName || (eff.source === 'env' ? 'تنظیمات .env' : eff.baseUrl)} · مدل ${eff.model}`
+    : 'هیچ LLM فعالی تنظیم نشده؛ تحلیل آفلاین اجرا می‌شود.';
+  const provider = $('#llmProvider');
+  if (!provider.options.length) {
+    provider.innerHTML = llmSettings.presets.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+    fillLlmForm();
+  }
+  list.innerHTML = llmSettings.profiles.length ? llmSettings.profiles.map(profile => `
+    <article class="llm-profile ${profile.active ? 'active' : ''}">
+      <h4>${esc(profile.name)} ${profile.active ? '<span class="chip">فعال</span>' : ''}</h4>
+      <p dir="ltr">${esc(profile.baseUrl)}</p>
+      <p>مدل: <span dir="ltr">${esc(profile.model)}</span>${profile.visionModel ? ` · Vision: <span dir="ltr">${esc(profile.visionModel)}</span>` : ''}</p>
+      <p>${profile.hasApiKey ? 'کلید ذخیره و رمزگذاری شده' : profile.keyUnavailable ? 'کلید قبلی با سکرت فعلی خوانا نیست؛ دوباره واردش کن' : 'کلید ندارد'}${profile.lastTest ? ` · آخرین تست: ${profile.lastTest.ok ? 'موفق' : 'ناموفق'}، ${esc(profile.lastTest.message)}` : ''}</p>
+      <div class="row">
+        ${profile.active ? '' : `<button class="mini-btn" data-llm-act="activate" data-id="${profile.id}">فعال کن</button>`}
+        <button class="mini-btn" data-llm-act="test" data-id="${profile.id}">تست اتصال</button>
+        <button class="mini-btn" data-llm-act="edit" data-id="${profile.id}">ویرایش</button>
+        <button class="mini-btn" data-llm-act="delete" data-id="${profile.id}">حذف</button>
+      </div>
+    </article>`).join('')
+    : '<div class="llm-profile"><h4>هنوز پروفایلی نیست</h4><p>از فرم روبه‌رو AvalAI یا هر ارائه‌دهندهٔ OpenAI-compatible را اضافه کن. تنظیمات .env فعلاً fallback است.</p></div>';
+  list.querySelectorAll('[data-llm-act]').forEach(btn => btn.onclick = async () => {
+    const profile = llmSettings.profiles.find(p => p.id === btn.dataset.id);
+    try {
+      btn.disabled = true;
+      if (btn.dataset.llmAct === 'edit') { fillLlmForm(profile); return; }
+      if (btn.dataset.llmAct === 'delete' && !confirm(`پروفایل «${profile.name}» حذف شود؟`)) return;
+      const path = btn.dataset.llmAct === 'delete'
+        ? '/api/llm/profiles/' + profile.id
+        : `/api/llm/profiles/${profile.id}/${btn.dataset.llmAct}`;
+      const method = btn.dataset.llmAct === 'delete' ? 'DELETE' : 'POST';
+      const data = await api(path, { method });
+      llmSettings = data;
+      if (data.result) toast(data.result.message, !data.result.ok);
+      else toast(btn.dataset.llmAct === 'delete' ? 'پروفایل حذف شد' : 'پروفایل فعال شد');
+      await refresh(false);
+    } catch (e) { toast(e.message, true); }
+    finally { btn.disabled = false; }
+  });
+}
+function collectLlmForm() {
+  return {
+    provider: $('#llmProvider').value,
+    name: $('#llmName').value,
+    baseUrl: $('#llmBaseUrl').value,
+    model: $('#llmModel').value,
+    visionModel: $('#llmVisionModel').value,
+    apiKey: $('#llmApiKey').value,
+    inputPrice: Number($('#llmInputPrice').value || 0),
+    outputPrice: Number($('#llmOutputPrice').value || 0),
+    activate: $('#llmActivate').checked,
+    clearApiKey: $('#llmClearKey').checked,
+  };
+}
+
 async function refresh(rerenderInbox = true) {
   const [itemsData, statsData, draftsData, statusData] = await Promise.all([
     api('/api/items'), api('/api/stats'), api('/api/drafts'), api('/api/status'),
   ]);
   items = itemsData.items; stats = statsData.stats; drafts = draftsData.drafts; statusInfo = statusData;
-  renderDashboard(); renderDrafts(); renderSettings();
+  try { llmSettings = await api('/api/llm/settings'); } catch { llmSettings = null; }
+  renderDashboard(); renderDrafts(); renderSettings(); renderLlmManager();
   if (rerenderInbox) await renderInbox();
 }
 
@@ -414,6 +506,58 @@ $('#reseedBtn').addEventListener('click', async () => {
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { $('#addModal').hidden = true; $('#drawer').hidden = true; $('#drawerBackdrop').hidden = true; }
+});
+
+$('#llmProvider').addEventListener('change', () => {
+  const preset = llmPreset();
+  if (!preset) return;
+  if (!$('#llmProfileId').value) {
+    $('#llmName').value = preset.name;
+    $('#llmBaseUrl').value = preset.baseUrl;
+    $('#llmModel').value = preset.model;
+    $('#llmInputPrice').value = preset.inputPrice;
+    $('#llmOutputPrice').value = preset.outputPrice;
+  }
+  $('#llmPresetNote').textContent = preset.note || '';
+});
+$('#llmForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const id = $('#llmProfileId').value;
+  $('#llmSave').disabled = true;
+  try {
+    llmSettings = await api(id ? '/api/llm/profiles/' + id : '/api/llm/profiles', {
+      method: id ? 'PATCH' : 'POST', body: JSON.stringify(collectLlmForm()),
+    });
+    toast('پروفایل LLM ذخیره شد');
+    fillLlmForm();
+    await refresh(false);
+  } catch (err) { toast(err.message, true); }
+  $('#llmSave').disabled = false;
+});
+$('#llmTest').addEventListener('click', async () => {
+  const form = collectLlmForm();
+  $('#llmTest').disabled = true;
+  $('#llmTestResult').textContent = 'در حال تست اتصال…';
+  try {
+    const data = await api('/api/llm/test', {
+      method: 'POST',
+      body: JSON.stringify({ profileId: $('#llmProfileId').value || null, baseUrl: form.baseUrl, model: form.model, apiKey: form.apiKey }),
+    });
+    $('#llmTestResult').textContent = data.result.message;
+    toast(data.result.message, !data.result.ok);
+  } catch (err) {
+    $('#llmTestResult').textContent = err.message;
+    toast(err.message, true);
+  }
+  $('#llmTest').disabled = false;
+});
+$('#llmCancel').addEventListener('click', () => fillLlmForm());
+$('#llmUseEnv').addEventListener('click', async () => {
+  try {
+    llmSettings = await api('/api/llm/active', { method: 'POST', body: JSON.stringify({ profileId: null }) });
+    toast('از این به بعد تنظیمات .env استفاده می‌شود');
+    await refresh(false);
+  } catch (e) { toast(e.message, true); }
 });
 
 refresh().catch(e => toast('خطا در بارگذاری: ' + e.message, true));
