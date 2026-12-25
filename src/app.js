@@ -256,7 +256,7 @@ function createApp(opts = {}) {
             return sendJson(res, 501, { ok: false, ...result });
           }
         }
-        if (p === '/api/drafts' && req.method === 'GET') return sendJson(res, 200, { ok: true, drafts: store.data.drafts });
+        if (p === '/api/drafts' && req.method === 'GET') return sendJson(res, 200, { ok: true, drafts: store.listDrafts() });
         if (p === '/api/drafts' && req.method === 'POST') {
           const body = await readBody(req);
           const items = (body.itemIds || []).map(id => store.getItem(id)).filter(Boolean);

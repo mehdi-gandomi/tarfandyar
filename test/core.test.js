@@ -124,3 +124,16 @@ test('اعتبارسنجی خروجی LLM و مسیر OpenAI-compatible با fet
   const offline = await analyzeWithLlm({ title: 'x', caption: 'y' }, {}, fakeFetch);
   assert.equal(offline.mode, 'offline');
 });
+
+test('دو پروسس روی یک فایل: پنل و polling دادهٔ هم را می‌بینند و بازنویسی نمی‌کنند', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tarfandyar-shared-'));
+  const file = path.join(dir, 'db.json');
+  const panel = new Store(file, { seed: false });
+  const bot = new Store(file, { seed: false });
+  const fromBot = bot.createItem({ title: 'از تلگرام', rawText: 'ترفند بات' }).item;
+  assert.equal(panel.listItems({ q: 'تلگرام' }).length, 1);
+  panel.createItem({ title: 'از پنل', rawText: 'ترفند پنل' });
+  assert.equal(bot.listItems({}).length, 2);
+  assert.ok(bot.getItem(fromBot.id));
+  assert.equal(panel.stats().total, 2);
+});

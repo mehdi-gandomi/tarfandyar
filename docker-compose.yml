@@ -1,0 +1,49 @@
+# ترفند‌یار روی سیستم خودت با Docker
+# پنل فقط:          docker compose up -d --build
+# پنل + بات تلگرام: docker compose --profile bot up -d --build
+# توقف:             docker compose --profile bot down
+# داده در volume به نام tarfandyar-data می‌ماند و با down پاک نمی‌شود.
+# برای پاک‌کردن داده هم باید صریحاً down -v بزنی؛ معمولاً این کار را نکن.
+
+services:
+  panel:
+    build: .
+    image: tarfandyar:local
+    container_name: tarfandyar-panel
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "4173"
+      DATA_FILE: /data/db.json
+    ports:
+      # فقط از خود همین سیستم باز می‌شود، نه از شبکهٔ محلی/اینترنت.
+      - "127.0.0.1:4173:4173"
+    volumes:
+      - tarfandyar-data:/data
+
+  telegram:
+    build: .
+    image: tarfandyar:local
+    container_name: tarfandyar-telegram
+    restart: unless-stopped
+    profiles: ["bot"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PORT: "4173"
+      DATA_FILE: /data/db.json
+    command: ["node", "scripts/telegram-poll.js"]
+    volumes:
+      - tarfandyar-data:/data
+    depends_on:
+      panel:
+        condition: service_started
+    # این کانتینر سرور وب نیست؛ healthcheck ایمیج برای پنل است.
+    healthcheck:
+      disable: true
+
+volumes:
+  tarfandyar-data:

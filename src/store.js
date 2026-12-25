@@ -49,27 +49,48 @@ class Store {
   constructor(file, opts = {}) {
     this.file = file;
     this.data = { items: [], drafts: [] };
+    this._mtimeMs = 0;
     this.load(opts.seed !== false);
   }
   load(seed) {
     try {
       if (fs.existsSync(this.file)) {
         const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-        if (parsed && Array.isArray(parsed.items)) { this.data = parsed; return; }
+        if (parsed && Array.isArray(parsed.items)) {
+          this.data = { items: parsed.items, drafts: Array.isArray(parsed.drafts) ? parsed.drafts : [] };
+          this._mtimeMs = fs.statSync(this.file).mtimeMs;
+          return;
+        }
       }
     } catch { /* فایل خراب: از صفر شروع می‌کنیم ولی روی آن نمی‌نویسیم تا save بعدی */ }
     if (seed) this.data.items = seedItems();
     this.save();
   }
+  /** پنل و polling تلگرام دو پروسس/کانتینر جدا روی یک فایل‌اند؛ قبل از هر خواندن/نوشتن،
+   *  اگر پروسس دیگر فایل را عوض کرده باشد نسخهٔ تازه خوانده می‌شود تا دادهٔ کهنه
+   *  روی دادهٔ جدید بازنویسی نشود. */
+  reloadIfChanged() {
+    try {
+      const stat = fs.statSync(this.file);
+      if (stat.mtimeMs === this._mtimeMs) return false;
+      const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      if (!parsed || !Array.isArray(parsed.items)) return false;
+      this.data = { items: parsed.items, drafts: Array.isArray(parsed.drafts) ? parsed.drafts : [] };
+      this._mtimeMs = stat.mtimeMs;
+      return true;
+    } catch { return false; }
+  }
   save() {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const tmp = this.file + '.tmp';
+    const tmp = `${this.file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
     fs.renameSync(tmp, this.file); // نوشتن اتمیک
+    try { this._mtimeMs = fs.statSync(this.file).mtimeMs; } catch { /* ignore */ }
   }
   reset(seed = true) { this.data = { items: seed ? seedItems() : [], drafts: [] }; this.save(); }
 
   createItem(input) {
+    this.reloadIfChanged();
     const item = {
       id: id('itm'),
       sourceType: input.sourceType || 'manual',
@@ -107,6 +128,7 @@ class Store {
   }
   getItem(itemId) { return this.data.items.find(i => i.id === itemId) || null; }
   updateItem(itemId, patch) {
+    this.reloadIfChanged();
     const item = this.getItem(itemId);
     if (!item) return null;
     const allowed = ['title','caption','transcript','transcriptStatus','transcriptReason','note','commentText','rawText','author','sourceUrl','mediaType','status','publishStatus','favorite','category','tags','links','leadMagnet','analysis','mediaStatus','categoryManual'];
@@ -118,12 +140,14 @@ class Store {
     return item;
   }
   deleteItem(itemId) {
+    this.reloadIfChanged();
     const before = this.data.items.length;
     this.data.items = this.data.items.filter(i => i.id !== itemId);
     if (this.data.items.length !== before) { this.save(); return true; }
     return false;
   }
   listItems({ q = '', category = '', status = '', publishStatus = '', favorite = '', sourceType = '', sort = 'newest', review = '' } = {}) {
+    this.reloadIfChanged();
     const needle = q.trim().toLowerCase();
     let out = this.data.items.filter(i => {
       if (category && i.category !== category) return false;
@@ -146,6 +170,7 @@ class Store {
     return out.map(withReview);
   }
   stats() {
+    this.reloadIfChanged();
     const items = this.data.items;
     const byCategory = {}, byStatus = {}, byPublish = {}, bySource = {};
     for (const i of items) {
@@ -175,18 +200,22 @@ class Store {
       byCategory, byStatus, byPublish, bySource, usage,
     };
   }
+  listDrafts() { this.reloadIfChanged(); return this.data.drafts; }
   createDraft(draft) {
+    this.reloadIfChanged();
     const d = { id: id('drf'), status: 'draft', createdAt: now(), updatedAt: now(), ...draft };
     this.data.drafts.unshift(d); this.save(); return d;
   }
   getDraft(draftId) { return this.data.drafts.find(d => d.id === draftId) || null; }
   updateDraft(draftId, patch) {
+    this.reloadIfChanged();
     const d = this.getDraft(draftId); if (!d) return null;
     for (const k of ['title','slug','excerpt','metaDescription','category','tags','bodyMarkdown','status','sources','itemIds'])
       if (k in patch) d[k] = patch[k];
     d.updatedAt = now(); this.save(); return d;
   }
   deleteDraft(draftId) {
+    this.reloadIfChanged();
     const before = this.data.drafts.length;
     this.data.drafts = this.data.drafts.filter(d => d.id !== draftId);
     if (this.data.drafts.length !== before) { this.save(); return true; }
