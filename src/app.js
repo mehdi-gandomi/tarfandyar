@@ -287,7 +287,7 @@ function createApp(opts = {}) {
             const tc = transcribeConfig(env);
             if (!tc.configured) {
               return sendJson(res, 501, { ok: false, status: 'needs_transcript_no_provider',
-                message: 'ارائه‌دهندهٔ رونویسی تنظیم نیست؛ TRANSCRIBE_PROVIDER (tinyasr/nvidia/groq/local) را در .env بگذار، یا ترنسکریپت را دستی بچسبان.' });
+                message: 'ارائه‌دهندهٔ رونویسی تنظیم نیست؛ TRANSCRIBE_PROVIDER (tinyasr/vajlabs/nvidia/groq/local) را در .env بگذار، یا ترنسکریپت را دستی بچسبان.' });
             }
             const dir = path.join(path.dirname(dataFile), 'media');
             let file = fs.existsSync(dir) ? fs.readdirSync(dir).find(f => f.startsWith(item.id + '.') && !f.endsWith('.txt')) : null;
