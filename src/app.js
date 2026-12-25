@@ -2,7 +2,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { Store } = require('./store');
+const { Store, withReview } = require('./store');
 const { extractLinks, extractHashtags } = require('./analyzer');
 const { createAnalyzeAndSave } = require('./analyze-item');
 const { createTelegramHandler, allowedUserIds: telegramAllowedIds } = require('./telegram');
@@ -180,11 +180,50 @@ function createApp(opts = {}) {
           const action = itemMatch[3];
           if (!action && req.method === 'GET') return sendJson(res, 200, { ok: true, item });
           if (!action && req.method === 'PATCH') {
-            try { return sendJson(res, 200, { ok: true, item: store.updateItem(item.id, await readBody(req)) }); }
+            try {
+              const body = await readBody(req);
+              // ست دسته از پنل یعنی دستهٔ دستی و قفل؛ مگر صریحاً categoryManual:false بیاید.
+              if ('category' in body && body.categoryManual === undefined) body.categoryManual = true;
+              return sendJson(res, 200, { ok: true, item: withReview(store.updateItem(item.id, body)) });
+            }
             catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
           }
           if (!action && req.method === 'DELETE') { store.deleteItem(item.id); return sendJson(res, 200, { ok: true }); }
-          if (action === 'reanalyze' && req.method === 'POST') return sendJson(res, 200, { ok: true, item: await analyzeAndSave(item) });
+          if (action === 'reanalyze' && req.method === 'POST') {
+            const body = await readBody(req).catch(() => ({}));
+            const saved = await analyzeAndSave(item, { overwriteManualCategory: !!body.overwriteManualCategory });
+            return sendJson(res, 200, { ok: true, item: withReview(saved),
+              message: saved.analysis && saved.analysis.mode === 'llm' ? 'تحلیل AI انجام شد.' : 'LLM تنظیم نیست؛ تحلیل آفلاین اجرا شد.' });
+          }
+          if (action === 'transcribe-force' && req.method === 'POST') {
+            // رونویسی اجباری دستی: دروازهٔ کفایت متن را دور می‌زند.
+            const tc = transcribeConfig(env);
+            if (!tc.configured) {
+              return sendJson(res, 501, { ok: false, status: 'needs_transcript_no_provider',
+                message: 'ارائه‌دهندهٔ رونویسی تنظیم نیست؛ TRANSCRIBE_PROVIDER (nvidia/groq/local) و کلیدش را در .env بگذار، یا ترنسکریپت را دستی بچسبان.' });
+            }
+            const dir = path.join(path.dirname(dataFile), 'media');
+            let file = fs.existsSync(dir) ? fs.readdirSync(dir).find(f => f.startsWith(item.id + '.') && !f.endsWith('.txt')) : null;
+            if (!file) {
+              const dl = await fetchMedia(item, env, dir);
+              if (!dl.ok || !dl.file) return sendJson(res, 501, { ok: false, status: dl.status, message: 'دانلود رسانه برای رونویسی اجباری ناموفق بود: ' + (dl.message || dl.status) });
+              file = path.basename(dl.file);
+            }
+            const result = await transcribeFile(path.join(dir, file), env, fetchFn);
+            if (!result.ok) {
+              store.updateItem(item.id, { transcriptStatus: result.status, transcriptReason: result.message });
+              return sendJson(res, 501, { ok: false, status: result.status, message: result.message });
+            }
+            const updated = store.updateItem(item.id, { transcript: result.transcript, mediaStatus: 'transcribed', transcriptStatus: 'transcribed', transcriptReason: 'رونویسی اجباری دستی از پنل. ' + (result.message || '') });
+            const saved = await analyzeAndSave(updated);
+            // analyzeAndSave وضعیت را already_have می‌کند؛ دلیل اجباری را برگردان
+            const finalItem = store.updateItem(item.id, { transcriptStatus: 'transcribed', transcriptReason: 'رونویسی اجباری دستی از پنل. ' + (result.message || '') });
+            return sendJson(res, 200, { ok: true, item: withReview(finalItem || saved), message: result.message });
+          }
+          if (action === 'transcribe-skip' && req.method === 'POST') {
+            const updated = store.updateItem(item.id, { transcriptStatus: 'skipped_by_user', transcriptReason: 'رونویسی با تصمیم دستی کاربر رد شد.' });
+            return sendJson(res, 200, { ok: true, item: withReview(updated), message: 'رونویسی رد شد و از صف بررسیِ رونویسی خارج شد.' });
+          }
           if (action === 'lead-magnet' && req.method === 'POST') {
             const body = await readBody(req);
             const dmText = body.dmText || '';

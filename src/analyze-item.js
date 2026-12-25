@@ -9,16 +9,21 @@ const { ensureTranscript } = require('./transcribe');
  *  باشد، اول رونویسی و بعد تحلیل روی متن کامل.
  *  بین سرور وب، وبهوک‌ها و polling تلگرام مشترک است تا منطق دو جا تکرار نشود. */
 function createAnalyzeAndSave(store, env = process.env, opts = {}) {
-  return async function analyzeAndSave(item) {
-    const gate = await ensureTranscript(item, { env, ...opts });
+  return async function analyzeAndSave(item, callOpts = {}) {
+    const merged = { ...opts, ...callOpts };
+    const gate = await ensureTranscript(item, { env, ...merged });
     const effective = gate.item;
     let analysis;
-    try { analysis = await analyzeWithLlm(effective, env, opts.fetchFn); }
+    try { analysis = await analyzeWithLlm(effective, env, merged.fetchFn); }
     catch (e) {
       analysis = analyzeOffline(effective);
       analysis.llmError = String(e.message || e);
     }
-    const patch = { analysis, category: analysis.category, tags: analysis.tags,
+    // دستهٔ دستی مهدی قفل است؛ تحلیل مجدد بی‌صدا بازنویسی‌اش نمی‌کند،
+    // مگر خودش صریحاً overwriteManualCategory را بفرستد.
+    const keepManual = item.categoryManual && !merged.overwriteManualCategory;
+    const patch = { analysis, category: keepManual ? item.category : analysis.category,
+      categoryManual: keepManual ? true : false, tags: analysis.tags,
       transcriptStatus: gate.transcriptStatus, transcriptReason: gate.transcriptReason,
       links: [...new Set([...(effective.links || []), ...(analysis.links || [])])] };
     if (effective.transcript && effective.transcript !== item.transcript) patch.transcript = effective.transcript;

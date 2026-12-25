@@ -56,6 +56,8 @@ function cardHtml(item, i, selectable) {
       <span class="chip">${esc(SOURCE_LABEL[item.sourceType] || item.sourceType)}</span>
       <span class="chip">${esc(STATUS_LABEL[item.status] || item.status)}</span>
       ${item.publishStatus !== 'private' ? `<span class="chip pub-${item.publishStatus}">${esc(PUB_LABEL[item.publishStatus])}</span>` : ''}
+      ${item.categoryManual ? '<span class="chip">✋ دستهٔ دستی</span>' : ''}
+      ${item.needsReview ? '<span class="chip pub-candidate">⚠ نیاز به بررسی</span>' : ''}
       ${item.demo ? '<span class="demo-flag">دمو</span>' : ''}
     </div>
     <h3>${esc(a.title || item.title || 'بدون عنوان')}</h3>
@@ -65,6 +67,8 @@ function cardHtml(item, i, selectable) {
     <div class="card-foot">
       <button class="mini-btn ${item.favorite ? 'on' : ''}" data-act="fav" data-id="${item.id}">${item.favorite ? '★ علاقه‌مندی' : '☆ علاقه‌مندی'}</button>
       <button class="mini-btn" data-act="done" data-id="${item.id}">${item.status === 'done' ? 'برگردان به صندوق' : 'انجام شد'}</button>
+      ${item.sourceUrl ? `<a class="mini-btn" href="${esc(item.sourceUrl)}" target="_blank" rel="noopener noreferrer" data-source-link>▶ مشاهدهٔ ویدیو/منبع اصلی</a>` : '<span class="chip">لینک منبع ثبت نشده</span>'}
+      <button class="mini-btn" data-act="ai" data-id="${item.id}">🤖 تحلیل AI</button>
       <span class="spacer"></span>
       <span class="chip">${a.mode === 'llm' ? 'تحلیل LLM' : 'تحلیل آفلاین'}</span>
     </div>
@@ -81,7 +85,7 @@ function bindCards(container) {
     });
     card.addEventListener('mouseleave', () => { card.style.transform = ''; });
     card.addEventListener('click', e => {
-      if (e.target.closest('button,input')) return;
+      if (e.target.closest('button,input,a')) return;
       openDrawer(card.dataset.id);
     });
   });
@@ -91,6 +95,11 @@ function bindCards(container) {
     try {
       if (btn.dataset.act === 'fav') await api('/api/items/' + item.id, { method: 'PATCH', body: JSON.stringify({ favorite: !item.favorite }) });
       if (btn.dataset.act === 'done') await api('/api/items/' + item.id, { method: 'PATCH', body: JSON.stringify({ status: item.status === 'done' ? 'inbox' : 'done' }) });
+      if (btn.dataset.act === 'ai') {
+        btn.disabled = true; btn.textContent = 'در حال تحلیل…';
+        const r = await api(`/api/items/${item.id}/reanalyze`, { method: 'POST', body: '{}' });
+        toast(r.message || 'تحلیل انجام شد');
+      }
       await refresh();
     } catch (err) { toast(err.message, true); }
   }));
@@ -109,7 +118,7 @@ function renderDashboard() {
   if (!stats) return;
   const cards = [
     [stats.total, 'کل ترفندها'], [stats.inbox, 'خوانده‌نشده'], [stats.done, 'انجام‌شده'],
-    [stats.favorites, 'علاقه‌مندی'], [stats.candidates, 'کاندید انتشار'], [stats.drafts, 'پیش‌نویس بلاگ'],
+    [stats.favorites, 'علاقه‌مندی'], [stats.candidates, 'کاندید انتشار'], [stats.needsReview || 0, '⚠ نیاز به بررسی'], [stats.drafts, 'پیش‌نویس بلاگ'],
   ];
   $('#statsGrid').innerHTML = cards.map(([n, l], i) =>
     `<div class="stat" style="animation-delay:${i * 70}ms"><div class="num">${fa(n)}</div><div class="lbl">${l}</div></div>`).join('');
@@ -136,7 +145,7 @@ async function renderInbox() {
   const q = new URLSearchParams({
     q: $('#fSearch').value, category: $('#fCategory').value, status: $('#fStatus').value,
     publishStatus: $('#fPublish').value, sourceType: $('#fSource').value,
-    favorite: $('#fFav').checked ? '1' : '', sort: $('#fSort').value,
+    favorite: $('#fFav').checked ? '1' : '', review: $('#fReview').checked ? '1' : '', sort: $('#fSort').value,
   });
   $('#inboxCards').innerHTML = '<div class="skeleton"></div>'.repeat(3);
   const data = await api('/api/items?' + q);
@@ -160,6 +169,8 @@ function openDrawer(id) {
       <span class="chip">${esc(STATUS_LABEL[item.status] || '')}</span>
       <span class="chip pub-${item.publishStatus}">${esc(PUB_LABEL[item.publishStatus])}</span>
       <span class="chip">${a.mode === 'llm' ? 'تحلیل LLM: ' + esc(a.model || '') : 'تحلیل آفلاین'}</span>
+      ${item.categoryManual ? '<span class="chip">✋ دستهٔ دستی (قفل)</span>' : ''}
+      ${item.needsReview ? '<span class="chip pub-candidate">⚠ نیاز به بررسی</span>' : ''}
       ${item.demo ? '<span class="demo-flag">دادهٔ دمو</span>' : ''}
     </div>
     ${a.summary ? `<div class="block"><h4>خلاصه</h4><p>${esc(a.summary)}</p></div>` : ''}
@@ -173,7 +184,28 @@ function openDrawer(id) {
       ${a.llmError ? `<p class="hint">LLM خطا داد و تحلیل آفلاین جایگزین شد: ${esc(a.llmError)}</p>` : ''}
       ${a.usage && a.mode === 'llm' ? `<p class="hint">مصرف: ${fa(a.usage.promptTokens)} توکن ورودی، ${fa(a.usage.completionTokens)} خروجی، برآورد هزینه $${a.usage.estimatedCostUsd}</p>` : ''}
     </div>
-    ${item.sourceUrl ? `<div class="block"><h4>منبع</h4><a href="${esc(item.sourceUrl)}" target="_blank" rel="noopener" dir="ltr">${esc(item.sourceUrl)}</a>${item.author ? `<div class="hint">نویسنده: @${esc(item.author.replace(/^@/, ''))}</div>` : ''}</div>` : ''}
+    <div class="block"><h4>منبع اصلی</h4>
+      ${item.sourceUrl
+        ? `<a class="btn primary" href="${esc(item.sourceUrl)}" target="_blank" rel="noopener noreferrer">▶ مشاهدهٔ ویدیو/منبع اصلی</a>
+           <div class="hint" dir="ltr">${esc(item.sourceUrl)}</div>`
+        : '<p class="hint">لینک منبع ثبت نشده است.</p>'}
+      ${item.author ? `<div class="hint">نویسنده: @${esc(item.author.replace(/^@/, ''))}</div>` : ''}
+    </div>
+    <div class="block"><h4>✋ ویرایش دستی</h4>
+      <label>عنوان<input id="mTitle" value="${esc(item.title || a.title || '')}"></label>
+      <div class="grid2">
+        <label>دسته‌بندی<select id="mCategory">
+          ${[...new Set([...Object.keys(CATEGORY_META), item.category].filter(Boolean))].map(c => `<option ${c === item.category ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+        </select></label>
+        <label>یا دستهٔ سفارشی<input id="mCategoryCustom" placeholder="خالی = انتخاب بالا"></label>
+      </div>
+      <label>تگ‌ها (با ویرگول)<input id="mTags" value="${esc((item.tags || []).join('، '))}"></label>
+      <label>وضعیت<select id="mStatus">
+        ${Object.entries(STATUS_LABEL).map(([v, l]) => `<option value="${v}" ${v === item.status ? 'selected' : ''}>${l}</option>`).join('')}
+      </select></label>
+      <button class="btn primary" id="mSave">ذخیرهٔ دستی (دسته قفل می‌شود)</button>
+      <p class="hint">دستهٔ دستی با تحلیل خودکار/مجدد بازنویسی نمی‌شود؛ فقط با تیک «بازنویسی دستهٔ دستی» زیر دکمهٔ تحلیل AI عوض می‌شود. با ست دستی، آیتم از صف بررسی خارج می‌شود.</p>
+    </div>
     ${item.leadMagnet ? `<div class="block"><h4>دایرکت lead-magnet ${item.leadMagnet.keyword ? '(کلمه: ' + esc(item.leadMagnet.keyword) + ')' : ''}</h4><div class="raw">${esc(item.leadMagnet.dmText || '')}</div></div>` : ''}
     ${(item.caption || item.transcript || item.rawText) ? `<div class="block"><h4>متن خام</h4><div class="raw">${esc([item.caption, item.transcript, item.rawText].filter(Boolean).join('\n\n'))}</div></div>` : ''}
     <div class="block"><h4>وضعیت مدیا: ${esc(item.mediaStatus || 'not_requested')}</h4>
@@ -183,7 +215,10 @@ function openDrawer(id) {
     <div class="drawer-actions">
       <button class="btn primary" id="dBlog">تبدیل به مقالهٔ بلاگ</button>
       <button class="btn" id="dCandidate">${item.publishStatus === 'candidate' ? 'حذف از کاندیدها' : 'کاندید انتشار کن'}</button>
-      <button class="btn" id="dReanalyze">تحلیل مجدد</button>
+      <button class="btn" id="dReanalyze">🤖 تحلیل AI</button>
+      <label class="check"><input type="checkbox" id="dOverwriteManual"> بازنویسی دستهٔ دستی</label>
+      <button class="btn" id="dForceTranscribe">🎙 رونویسی اجباری</button>
+      <button class="btn" id="dSkipTranscribe">رد رونویسی</button>
       <button class="btn" id="dFetch">تلاش دانلود مدیا</button>
       <button class="btn" id="dArchive">${item.status === 'archived' ? 'خروج از آرشیو' : 'آرشیو'}</button>
       <button class="btn danger" id="dDelete">حذف</button>
@@ -201,7 +236,33 @@ function openDrawer(id) {
     await api('/api/items/' + item.id, { method: 'PATCH', body: JSON.stringify({ publishStatus: item.publishStatus === 'candidate' ? 'private' : 'candidate' }) });
     toast('وضعیت انتشار به‌روز شد');
   });
-  $('#dReanalyze').onclick = () => act(async () => { await api(`/api/items/${item.id}/reanalyze`, { method: 'POST', body: '{}' }); toast('تحلیل مجدد انجام شد'); });
+  $('#mSave').onclick = () => act(async () => {
+    const category = $('#mCategoryCustom').value.trim() || $('#mCategory').value;
+    await api('/api/items/' + item.id, { method: 'PATCH', body: JSON.stringify({
+      title: $('#mTitle').value.trim(), category, categoryManual: true,
+      tags: $('#mTags').value.split(/[،,]/).map(x => x.trim()).filter(Boolean),
+      status: $('#mStatus').value,
+    }) });
+    toast('دستی ذخیره شد؛ دسته قفل و از صف بررسی خارج شد');
+  });
+  $('#dReanalyze').onclick = async e => {
+    const btn = e.currentTarget; btn.disabled = true; btn.textContent = 'در حال تحلیل…';
+    try {
+      const r = await api(`/api/items/${item.id}/reanalyze`, { method: 'POST', body: JSON.stringify({ overwriteManualCategory: $('#dOverwriteManual').checked }) });
+      toast(r.message || 'تحلیل انجام شد'); close(); await refresh();
+    } catch (err) { toast(err.message, true); btn.disabled = false; btn.textContent = '🤖 تحلیل AI'; }
+  };
+  $('#dForceTranscribe').onclick = async e => {
+    const btn = e.currentTarget; btn.disabled = true; btn.textContent = 'در حال رونویسی…';
+    try {
+      const r = await api(`/api/items/${item.id}/transcribe-force`, { method: 'POST', body: '{}' });
+      toast(r.message || 'رونویسی انجام شد'); close(); await refresh();
+    } catch (err) { toast(err.message, true); btn.disabled = false; btn.textContent = '🎙 رونویسی اجباری'; }
+  };
+  $('#dSkipTranscribe').onclick = () => act(async () => {
+    const r = await api(`/api/items/${item.id}/transcribe-skip`, { method: 'POST', body: '{}' });
+    toast(r.message || 'رونویسی رد شد');
+  });
   $('#dArchive').onclick = () => act(async () => {
     await api('/api/items/' + item.id, { method: 'PATCH', body: JSON.stringify({ status: item.status === 'archived' ? 'inbox' : 'archived' }) });
   });
@@ -327,7 +388,7 @@ $('#addForm').addEventListener('submit', async e => {
   } catch (err) { toast(err.message, true); }
   $('#addSubmit').disabled = false; $('#addSubmit').textContent = 'ذخیره و تحلیل کن';
 });
-['fSearch', 'fCategory', 'fStatus', 'fPublish', 'fSource', 'fFav', 'fSort'].forEach(id =>
+['fSearch', 'fCategory', 'fStatus', 'fPublish', 'fSource', 'fFav', 'fReview', 'fSort'].forEach(id =>
   $('#' + id).addEventListener('input', () => renderInbox().catch(e => toast(e.message, true))));
 $('#combineBtn').addEventListener('click', async () => {
   try {
