@@ -69,6 +69,10 @@ class Store {
       title: input.title || '',
       caption: input.caption || '',
       transcript: input.transcript || '',
+      transcriptStatus: input.transcriptStatus || 'not_requested',
+      transcriptReason: input.transcriptReason || '',
+      note: input.note || '',
+      commentText: input.commentText || '',
       rawText: input.rawText || '',
       mediaType: input.mediaType || 'unknown',
       status: 'inbox',
@@ -94,7 +98,7 @@ class Store {
   updateItem(itemId, patch) {
     const item = this.getItem(itemId);
     if (!item) return null;
-    const allowed = ['title','caption','transcript','rawText','author','sourceUrl','mediaType','status','publishStatus','favorite','category','tags','links','leadMagnet','analysis','mediaStatus'];
+    const allowed = ['title','caption','transcript','transcriptStatus','transcriptReason','note','commentText','rawText','author','sourceUrl','mediaType','status','publishStatus','favorite','category','tags','links','leadMagnet','analysis','mediaStatus'];
     for (const k of allowed) if (k in patch) item[k] = patch[k];
     if (patch.status && !STATUSES.includes(patch.status)) throw new Error('وضعیت نامعتبر است');
     if (patch.publishStatus && !PUBLISH_STATUSES.includes(patch.publishStatus)) throw new Error('وضعیت انتشار نامعتبر است');

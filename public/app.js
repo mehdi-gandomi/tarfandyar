@@ -178,6 +178,8 @@ function openDrawer(id) {
     ${(item.caption || item.transcript || item.rawText) ? `<div class="block"><h4>متن خام</h4><div class="raw">${esc([item.caption, item.transcript, item.rawText].filter(Boolean).join('\n\n'))}</div></div>` : ''}
     <div class="block"><h4>وضعیت مدیا: ${esc(item.mediaStatus || 'not_requested')}</h4>
       <p class="hint">دانلود از اینستا شکننده است؛ اگر ناموفق بود، فایل/ترنسکریپت را دستی اضافه کن.</p></div>
+    ${item.transcriptStatus && item.transcriptStatus !== 'not_requested' ? `<div class="block"><h4>🎙 رونویسی: ${esc(item.transcriptStatus)}</h4>
+      ${item.transcriptReason ? `<p class="hint">${esc(item.transcriptReason)}</p>` : ''}</div>` : ''}
     <div class="drawer-actions">
       <button class="btn primary" id="dBlog">تبدیل به مقالهٔ بلاگ</button>
       <button class="btn" id="dCandidate">${item.publishStatus === 'candidate' ? 'حذف از کاندیدها' : 'کاندید انتشار کن'}</button>

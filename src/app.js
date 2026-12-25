@@ -11,6 +11,7 @@ const { draftFromItems, draftToMarkdownFile } = require('./blog');
 const { parseInstagramWebhook } = require('./webhooks');
 const { allowedSenderIds, isSenderAllowed, replyEnabled, sendInstagramReply } = require('./instagram');
 const { toolStatus, fetchMedia, transcribe } = require('./media');
+const { transcribeConfig, transcribeFile } = require('./transcribe');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
@@ -34,7 +35,7 @@ function createApp(opts = {}) {
   // متن پیام و توکن هرگز لاگ نمی‌شوند؛ این مقدار فقط در /api/status (پشت ADMIN_TOKEN) دیده می‌شود.
   let lastInstagramSenderId = '';
 
-  const analyzeAndSave = createAnalyzeAndSave(store, env);
+  const analyzeAndSave = createAnalyzeAndSave(store, env, { fetchFn, downloadDir: path.join(path.dirname(dataFile), 'media') });
   const handleTelegramUpdate = createTelegramHandler({ store, env, fetchFn, analyzeAndSave, logger });
 
   function sendJson(res, code, obj) {
@@ -140,6 +141,7 @@ function createApp(opts = {}) {
               allowedSenderCount: allowedSenderIds(env).length,
               lastSenderId: lastInstagramSenderId || null,
             },
+            transcribe: (() => { const c = transcribeConfig(env); return { provider: c.provider, configured: c.configured, model: c.model || null }; })(),
             adminProtected: !!env.ADMIN_TOKEN,
             tools: await toolStatus(env),
           });
@@ -202,9 +204,13 @@ function createApp(opts = {}) {
           if (action === 'transcribe' && req.method === 'POST') {
             const dir = path.join(path.dirname(dataFile), 'media');
             const file = fs.existsSync(dir) ? fs.readdirSync(dir).find(f => f.startsWith(item.id + '.') && !f.endsWith('.txt')) : null;
-            const result = await transcribe(file ? path.join(dir, file) : '', env);
+            // اقدام دستی کاربر از دروازهٔ کفایت متن رد می‌شود؛ ارائه‌دهندهٔ env اگر تنظیم است، وگرنه Whisper محلی.
+            const tc = transcribeConfig(env);
+            const result = tc.provider !== 'none'
+              ? await transcribeFile(file ? path.join(dir, file) : '', env, fetchFn)
+              : await transcribe(file ? path.join(dir, file) : '', env);
             if (result.ok) {
-              const updated = store.updateItem(item.id, { transcript: result.transcript, mediaStatus: 'transcribed' });
+              const updated = store.updateItem(item.id, { transcript: result.transcript, mediaStatus: 'transcribed', transcriptStatus: 'transcribed', transcriptReason: result.message || 'رونویسی دستی از پنل.' });
               return sendJson(res, 200, { ok: true, item: await analyzeAndSave(updated), message: result.message });
             }
             store.updateItem(item.id, { mediaStatus: result.status });

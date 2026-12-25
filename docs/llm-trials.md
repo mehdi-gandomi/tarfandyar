@@ -117,7 +117,8 @@
 - **کارت بانکی:** طبق کاتالوگ رسمی، trial بدون کارت اعتباری است.
 - **OpenAI-compatible:** بله — `LLM_BASE_URL=https://integrate.api.nvidia.com/v1`
 - **مدل پیشنهادی:** `meta/llama-3.1-8b-instruct` (مثال رسمی quickstart؛ شناسهٔ روز را در کاتالوگ تأیید کنید).
-- **منابع رسمی:** https://docs.api.nvidia.com/nim/docs/faq و https://build.nvidia.com/llms.txt
+- **رونویسی ویدیو (ASR):** انویدیا فقط متنی نیست؛ مدل‌های ASR هم دارد. Parakeet عمدتاً انگلیسی و چند زبان اروپایی است و فارسی ندارد (مسیر HTTP ‏`/v1/audio/transcriptions` روی دامنهٔ invocation مدل)؛ برای فارسی whisper-large-v3 چندزبانه روی NIM/Riva لازم است که صفحهٔ رسمی مدلش مسیر gRPC با همان کلید NVIDIA را نشان می‌دهد. endpoint میزبانی‌شدهٔ HTTP برای Whisper از منبع رسمی قطعی نشد؛ در ترفند‌یار آدرس کامل با `NVIDIA_ASR_URL` از صفحهٔ مدل در build.nvidia.com برداشته می‌شود و باید با کلید واقعی تست شود. جایگزین سادهٔ رونویسی: Groq با `whisper-large-v3-turbo` روی `https://api.groq.com/openai/v1/audio/transcriptions` (سقف فایل ۲۵ مگابایت در پلن رایگان). در ترفند‌یار اول کپشن/متن موجود چک می‌شود و رونویسی فقط وقتی انجام می‌شود که متن برای استخراج ابزار/لینک/مراحل کافی نباشد.
+- **منابع رسمی:** https://docs.api.nvidia.com/nim/docs/faq و https://build.nvidia.com/llms.txt و https://build.nvidia.com/openai/whisper-large-v3/api و https://build.nvidia.com/nvidia/parakeet-tdt-0_6b/api
 
 ### 11) Cerebras
 

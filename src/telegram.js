@@ -76,6 +76,10 @@ function confirmationText(item, duplicate, isMedia = false) {
   const tags = ((item && item.tags) || a.tags || []).slice(0, 5);
   if (tags.length) lines.push('تگ: ' + tags.map(t => '#' + t).join(' '));
   if (a.practicalTip) lines.push('نکتهٔ عملی: ' + String(a.practicalTip).slice(0, 220));
+  const ts = item && item.transcriptStatus;
+  if (ts === 'skipped_caption_sufficient') lines.push('🎙 رونویسی لازم نشد؛ کپشن/متن برای استخراج ابزار و مراحل کافی بود.');
+  else if (ts === 'transcribed') lines.push('🎙 ویدیو رونویسی شد و متن آن هم تحلیل شد.');
+  else if (ts && ts.startsWith('needs_transcript')) lines.push('🎙 متن موجود کافی نبود و رونویسی انجام نشد؛ دلیلش در پنل روی آیتم ثبت شده.');
   if (isMedia) lines.push('توجه: فعلاً متن و کپشن ثبت می‌شود و خود فایل مدیا دانلود نمی‌شود.');
   return lines.join('\n');
 }
