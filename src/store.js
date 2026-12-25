@@ -203,6 +203,8 @@ class Store {
       leadMagnet: input.leadMagnet || null,
       analysis: null,
       mediaStatus: input.mediaStatus || 'not_requested',
+      mediaFile: input.mediaFile || '',
+      durationSeconds: input.durationSeconds || null,
       demo: !!input.demo,
       createdAt: now(), updatedAt: now(),
     };
@@ -218,7 +220,7 @@ class Store {
     this.reloadIfChanged();
     const item = this.getItem(itemId);
     if (!item) return null;
-    const allowed = ['title','caption','transcript','transcriptStatus','transcriptReason','note','commentText','rawText','author','sourceUrl','mediaType','status','publishStatus','favorite','category','tags','links','leadMagnet','analysis','mediaStatus','categoryManual'];
+    const allowed = ['title','caption','transcript','transcriptStatus','transcriptReason','note','commentText','rawText','author','sourceUrl','mediaType','status','publishStatus','favorite','category','tags','links','leadMagnet','analysis','mediaStatus','mediaFile','durationSeconds','categoryManual'];
     for (const k of allowed) if (k in patch) item[k] = patch[k];
     if (patch.status && !STATUSES.includes(patch.status)) throw new Error('وضعیت نامعتبر است');
     if (patch.publishStatus && !PUBLISH_STATUSES.includes(patch.publishStatus)) throw new Error('وضعیت انتشار نامعتبر است');

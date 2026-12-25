@@ -54,7 +54,8 @@ function createApp(opts = {}) {
   let lastInstagramSenderId = '';
 
   const analyzeAndSave = createAnalyzeAndSave(store, env, { fetchFn, downloadDir: path.join(path.dirname(dataFile), 'media'), getEnv: () => resolveLlmEnv(store, env) });
-  const handleTelegramUpdate = createTelegramHandler({ store, env, fetchFn, analyzeAndSave, logger });
+  const handleTelegramUpdate = createTelegramHandler({ store, env, fetchFn, analyzeAndSave, logger,
+    mediaDir: path.join(path.dirname(dataFile), 'media') });
 
   function sendJson(res, code, obj) {
     const body = JSON.stringify(obj);
