@@ -7,6 +7,7 @@ const { analyzeOffline, extractLinks, extractHashtags } = require('./analyzer');
 const { analyzeWithLlm, llmConfigured, llmConfig } = require('./llm');
 const { draftFromItems, draftToMarkdownFile } = require('./blog');
 const { parseTelegramUpdate, parseInstagramWebhook } = require('./webhooks');
+const { allowedSenderIds, isSenderAllowed, replyEnabled, sendInstagramReply } = require('./instagram');
 const { toolStatus, fetchMedia, transcribe } = require('./media');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -25,6 +26,11 @@ function createApp(opts = {}) {
   const env = opts.env || process.env;
   const dataFile = opts.dataFile || env.DATA_FILE || path.join(__dirname, '..', 'data', 'db.json');
   const store = new Store(dataFile, { seed: env.SEED_DEMO !== '0' });
+  const fetchFn = opts.fetchFn || fetch;
+  const logger = opts.logger || console;
+  // آخرین IGSID دیده‌شده، فقط برای اینکه مهدی شناسهٔ خودش را برای allowlist پیدا کند.
+  // متن پیام و توکن هرگز لاگ نمی‌شوند؛ این مقدار فقط در /api/status (پشت ADMIN_TOKEN) دیده می‌شود.
+  let lastInstagramSenderId = '';
 
   async function analyzeAndSave(item) {
     let analysis;
@@ -86,13 +92,36 @@ function createApp(opts = {}) {
         return sendJson(res, 403, { ok: false, error: 'verify token نامعتبر یا تنظیم نشده' });
       }
       if (p === '/webhooks/instagram' && req.method === 'POST') {
+        // پیام‌های is_echo در پارس حذف می‌شوند؛ اینجا فقط پیام ورودی واقعی می‌رسد:
+        // شیر/فوروارد از اکانت شخصی مهدی به پیج جدای Professional خودش.
         const inputs = parseInstagramWebhook(await readBody(req));
         const results = [];
+        const repliedFor = new Set();
         for (const input of inputs) {
+          const senderId = input._senderId || '';
           delete input._senderId;
+          if (senderId) {
+            lastInstagramSenderId = senderId;
+            // فقط شناسهٔ فرستنده لاگ می‌شود تا مهدی IGSID خودش را برای allowlist پیدا کند؛
+            // متن پیام و توکن هرگز لاگ نمی‌شوند.
+            logger.log(`[instagram] پیام ورودی از IGSID=${senderId}`);
+          }
+          if (!isSenderAllowed(env, senderId)) {
+            results.push({ ignored: true, reason: 'sender_not_allowed' });
+            continue;
+          }
           const { item, duplicate } = store.createItem(input);
-          if (!duplicate) await analyzeAndSave(item);
-          results.push({ id: item.id, duplicate });
+          const saved = duplicate ? item : await analyzeAndSave(item);
+          // جواب تأییدی در همان دایرکت، best-effort: خطای ارسال وبهوک را خراب نمی‌کند.
+          let reply = { sent: false, skipped: true, reason: 'already_replied' };
+          const replyKey = senderId + ':' + item.id;
+          if (!repliedFor.has(replyKey)) {
+            repliedFor.add(replyKey);
+            reply = await sendInstagramReply({ env, recipientId: senderId, item: saved, duplicate, fetchFn });
+            if (!reply.sent && !reply.skipped)
+              logger.log(`[instagram] ارسال جواب تأییدی ناموفق بود: ${reply.error}`);
+          }
+          results.push({ id: item.id, duplicate, reply });
         }
         return sendJson(res, 200, { ok: true, results });
       }
@@ -108,7 +137,14 @@ function createApp(opts = {}) {
             ok: true,
             llm: { configured: llmConfigured(env), baseUrl: cfg.baseUrl || null, model: cfg.model || null, visionModel: cfg.visionModel || null, mode: llmConfigured(env) ? 'llm' : 'offline' },
             telegram: { configured: !!env.TELEGRAM_BOT_TOKEN, webhookSecret: !!env.TELEGRAM_WEBHOOK_SECRET },
-            instagram: { verifyToken: !!env.INSTAGRAM_VERIFY_TOKEN, accessToken: !!env.INSTAGRAM_ACCESS_TOKEN },
+            instagram: {
+              verifyToken: !!env.INSTAGRAM_VERIFY_TOKEN,
+              accessToken: !!env.INSTAGRAM_ACCESS_TOKEN,
+              replyEnabled: replyEnabled(env),
+              allowlistConfigured: allowedSenderIds(env).length > 0,
+              allowedSenderCount: allowedSenderIds(env).length,
+              lastSenderId: lastInstagramSenderId || null,
+            },
             adminProtected: !!env.ADMIN_TOKEN,
             tools: await toolStatus(env),
           });
