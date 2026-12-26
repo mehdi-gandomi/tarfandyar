@@ -1,0 +1,24 @@
+# ترفند‌یار — حالت توسعه: کد را روی ویندوز ویرایش کن، بدون rebuild ایمیج.
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile bot up -d
+# سورس به‌صورت read-only روی ایمیج mount می‌شود؛ داده در volume به نام
+# tarfandyar-data (/data) می‌ماند، پس حالت dev و عادی یک دیتابیس مشترک دارند.
+# اپ وابستگی npm ندارد، پس node_modulesای نیست که زیر mount پنهان شود.
+# مدل‌ها و باینری TinyASR داخل ایمیج‌اند و دست‌نخورده می‌مانند.
+# `node --watch` با تغییر فایل، پروسه را خودش ری‌استارت می‌کند.
+services:
+  panel:
+    volumes:
+      - ./server.js:/app/server.js:ro
+      - ./src:/app/src:ro
+      - ./public:/app/public:ro
+      - ./scripts:/app/scripts:ro
+      - ./package.json:/app/package.json:ro
+    command: ["node", "--watch", "server.js"]
+  telegram:
+    volumes:
+      - ./server.js:/app/server.js:ro
+      - ./src:/app/src:ro
+      - ./scripts:/app/scripts:ro
+      - ./package.json:/app/package.json:ro
+    command: ["node", "--watch", "scripts/telegram-poll.js"]
