@@ -6,7 +6,7 @@ const path = require('path');
 const { Store, withReview } = require('./store');
 const { extractLinks, extractHashtags } = require('./analyzer');
 const { createAnalyzeAndSave } = require('./analyze-item');
-const { createTelegramHandler, allowedUserIds: telegramAllowedIds } = require('./telegram');
+const { createTelegramHandler, allowedUserIds: telegramAllowedIds, getMe: getTelegramMe } = require('./telegram');
 const { publicLlmSettings, resolveLlmEnv, testLlmConnection, decryptApiKey } = require('./llm-profiles');
 const { draftFromItems, draftToMarkdownFile } = require('./blog');
 const { parseInstagramWebhook } = require('./webhooks');
@@ -151,13 +151,22 @@ function createApp(opts = {}) {
           return sendJson(res, 200, {
             ok: true,
             llm: { ...llmSettings.effective, mode: llmSettings.effective.configured ? 'llm' : 'offline', profileCount: llmSettings.profiles.length },
-            telegram: {
-              configured: !!env.TELEGRAM_BOT_TOKEN,
-              webhookSecret: !!env.TELEGRAM_WEBHOOK_SECRET,
-              allowlistConfigured: telegramAllowedIds(env).length > 0,
-              allowedUserCount: telegramAllowedIds(env).length,
-              panelUrl: !!env.PANEL_URL,
-            },
+            telegram: (() => {
+              const tg = store.getTelegramSettings();
+              return {
+                configured: !!env.TELEGRAM_BOT_TOKEN,
+                webhookSecret: !!env.TELEGRAM_WEBHOOK_SECRET,
+                allowlistConfigured: telegramAllowedIds(env).length > 0,
+                allowedUserCount: telegramAllowedIds(env).length,
+                paired: !!tg.ownerId,
+                ownerId: tg.ownerId,
+                ownerName: tg.ownerName || '',
+                pairedAt: tg.pairedAt,
+                pairingPending: !!(tg.pairing && Date.parse(tg.pairing.expiresAt) > Date.now()),
+                allowAll: String(env.TELEGRAM_ALLOW_ALL || '') === '1',
+                panelUrl: !!env.PANEL_URL,
+              };
+            })(),
             instagram: {
               verifyToken: !!env.INSTAGRAM_VERIFY_TOKEN,
               accessToken: !!env.INSTAGRAM_ACCESS_TOKEN,
@@ -233,6 +242,32 @@ function createApp(opts = {}) {
             }
           }
           return sendJson(res, 404, { ok: false, error: 'مسیر مدیریت LLM پیدا نشد' });
+        }
+        if (p.startsWith('/api/telegram/')) {
+          if (!llmSettingsAllowed(req)) {
+            return sendJson(res, 403, { ok: false, error: 'اتصال تلگرام از پنل روی سرور عمومی فقط با ADMIN_TOKEN مجاز است.' });
+          }
+          if (p === '/api/telegram/pairing' && req.method === 'POST') {
+            if (!env.TELEGRAM_BOT_TOKEN) {
+              return sendJson(res, 400, { ok: false, error: 'اول توکن بات را در .env بگذار و سرویس را بالا بیاور؛ بعد اتصال حساب از همین‌جا خودکار انجام می‌شود.' });
+            }
+            const pairing = store.createTelegramPairing();
+            const me = await getTelegramMe(env, fetchFn);
+            const username = me.ok && me.result && me.result.username ? me.result.username : '';
+            return sendJson(res, 200, {
+              ok: true,
+              pairingUrl: username ? `https://t.me/${username}?start=${pairing.code}` : null,
+              botUsername: username || null,
+              pairCommand: `/pair ${pairing.code}`,
+              expiresAt: pairing.expiresAt,
+              note: username ? null : 'نام کاربری بات از تلگرام خوانده نشد؛ دستور اتصال را دستی برای بات بفرست.',
+            });
+          }
+          if (p === '/api/telegram/owner' && req.method === 'DELETE') {
+            store.clearTelegramOwner();
+            return sendJson(res, 200, { ok: true, paired: false });
+          }
+          return sendJson(res, 404, { ok: false, error: 'مسیر اتصال تلگرام پیدا نشد' });
         }
         if (p === '/api/stats' && req.method === 'GET') return sendJson(res, 200, { ok: true, stats: store.stats() });
         if (p === '/api/reset' && req.method === 'POST') {

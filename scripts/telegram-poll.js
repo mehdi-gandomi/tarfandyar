@@ -44,7 +44,7 @@ async function main() {
     console.log('\nدر حال توقف تمیز بات…');
     controller.abort();
   });
-  console.log('بات در حال گوش دادن است. در تلگرام /id و بعد یک لینک تست بفرست. توقف با Ctrl+C');
+  console.log('بات در حال گوش دادن است. اگر حسابت وصل نیست، از پنل تنظیمات ← اتصال تلگرام را بزن؛ بعد یک لینک تست بفرست. توقف با Ctrl+C');
   const result = await runPolling({ env, handleUpdate: handleTelegramUpdate, signal: controller.signal });
   if (!result.ok) process.exit(1);
   console.log('بات متوقف شد.');

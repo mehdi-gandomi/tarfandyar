@@ -57,7 +57,7 @@ test('CRUD API، تحلیل خودکار، بلاگ و خروجی Markdown', asy
 });
 
 test('auth با ADMIN_TOKEN و سکرت وبهوک تلگرام و تأیید اینستا', async () => {
-  await withServer({ ADMIN_TOKEN: 'secret-token', TELEGRAM_WEBHOOK_SECRET: 'tg-secret', INSTAGRAM_VERIFY_TOKEN: 'ig-verify' }, async base => {
+  await withServer({ ADMIN_TOKEN: 'secret-token', TELEGRAM_WEBHOOK_SECRET: 'tg-secret', TELEGRAM_ALLOW_ALL: '1', INSTAGRAM_VERIFY_TOKEN: 'ig-verify' }, async base => {
     let res = await fetch(base + '/api/items');
     assert.equal(res.status, 401);
     res = await fetch(base + '/api/items', { headers: { Authorization: 'Bearer secret-token' } });

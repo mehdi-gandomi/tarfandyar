@@ -46,6 +46,20 @@ function needsReview(item) {
 }
 function withReview(item) { return item ? { ...item, needsReview: needsReview(item) } : item; }
 
+function normalizeTelegramSettings(raw) {
+  const t = raw && typeof raw === 'object' ? raw : {};
+  const pairing = t.pairing && typeof t.pairing === 'object' ? t.pairing : null;
+  return {
+    ownerId: t.ownerId ? String(t.ownerId) : null,
+    ownerName: typeof t.ownerName === 'string' ? t.ownerName.slice(0, 80) : '',
+    pairedAt: t.pairedAt || null,
+    pairing: pairing && pairing.codeHash && pairing.expiresAt
+      ? { codeHash: String(pairing.codeHash), expiresAt: String(pairing.expiresAt) } : null,
+  };
+}
+function pairingHash(code) {
+  return crypto.createHash('sha256').update(String(code || '')).digest('hex');
+}
 function normalizeData(parsed) {
   const settings = parsed && parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {};
   return {
@@ -54,6 +68,7 @@ function normalizeData(parsed) {
     settings: {
       llmProfiles: Array.isArray(settings.llmProfiles) ? settings.llmProfiles : [],
       activeLlmProfileId: settings.activeLlmProfileId || null,
+      telegram: normalizeTelegramSettings(settings.telegram),
     },
   };
 }
@@ -61,7 +76,7 @@ function normalizeData(parsed) {
 class Store {
   constructor(file, opts = {}) {
     this.file = file;
-    this.data = { items: [], drafts: [], settings: { llmProfiles: [], activeLlmProfileId: null } };
+    this.data = { items: [], drafts: [], settings: { llmProfiles: [], activeLlmProfileId: null, telegram: normalizeTelegramSettings() } };
     this.llmSecret = opts.llmSecret || '';
     this._mtimeMs = 0;
     this.load(opts.seed !== false);
@@ -174,6 +189,40 @@ class Store {
     profile.updatedAt = now();
     this.save();
     return profile;
+  }
+
+  getTelegramSettings() {
+    this.reloadIfChanged();
+    return { ...this.data.settings.telegram };
+  }
+  createTelegramPairing(ttlMs = 10 * 60 * 1000) {
+    this.reloadIfChanged();
+    const code = 'pair_' + crypto.randomBytes(12).toString('hex');
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    this.data.settings.telegram.pairing = { codeHash: pairingHash(code), expiresAt };
+    this.save();
+    return { code, expiresAt };
+  }
+  pairTelegramOwner(code, userId, userName = '') {
+    this.reloadIfChanged();
+    const telegram = this.data.settings.telegram;
+    const pairing = telegram.pairing;
+    if (!pairing || !userId || Date.parse(pairing.expiresAt) < Date.now()) return null;
+    const expected = Buffer.from(pairing.codeHash, 'hex');
+    const actual = Buffer.from(pairingHash(code), 'hex');
+    if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) return null;
+    telegram.ownerId = String(userId);
+    telegram.ownerName = String(userName || '').slice(0, 80);
+    telegram.pairedAt = now();
+    telegram.pairing = null;
+    this.save();
+    return { ownerId: telegram.ownerId, ownerName: telegram.ownerName, pairedAt: telegram.pairedAt };
+  }
+  clearTelegramOwner() {
+    this.reloadIfChanged();
+    this.data.settings.telegram = normalizeTelegramSettings();
+    this.save();
+    return true;
   }
 
   createItem(input) {

@@ -223,6 +223,9 @@ select,.filters input[type="search"]{background:var(--surface2);border:1px solid
 
 /* LLM manager */
 .llm-manager{margin-bottom:18px}
+.telegram-pairing{margin-bottom:18px}
+.telegram-pairing h3{margin-top:0}
+.telegram-pairing p{color:var(--muted)}
 .llm-head{display:flex;justify-content:space-between;gap:16px;align-items:flex-start;margin-bottom:16px}
 .llm-head h3{margin:0 0 6px}.llm-head p{margin:0;color:var(--muted)}
 .llm-layout{display:grid;grid-template-columns:minmax(280px,.9fr) minmax(320px,1.1fr);gap:20px;align-items:start}

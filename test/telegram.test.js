@@ -17,7 +17,7 @@ function fakeTelegramFetch(calls) {
 function makeApp(env, fetchFn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tarfandyar-tg-'));
   return createApp({
-    env: { SEED_DEMO: '0', TELEGRAM_BOT_TOKEN: 'test-token-not-real', ...env },
+    env: { SEED_DEMO: '0', TELEGRAM_BOT_TOKEN: 'test-token-not-real', TELEGRAM_ALLOW_ALL: '1', ...env },
     dataFile: path.join(dir, 'db.json'),
     logger: { log() {} },
     fetchFn,
@@ -81,7 +81,8 @@ test('allowlist تلگرام: /id برای همه، بقیه فقط برای م�
   const mine = await app.handleTelegramUpdate(msg('ترفند خودم با Docker'));
   assert.equal(mine.duplicate, false);
   assert.equal(app.store.stats().total, 1);
-  assert.equal(isUserAllowed({}, 'anyone'), true);
+  assert.equal(isUserAllowed({}, 'anyone'), false);
+  assert.equal(isUserAllowed({ TELEGRAM_ALLOW_ALL: '1' }, 'anyone'), true);
   assert.equal(isUserAllowed({ TELEGRAM_ALLOWED_USER_IDS: '1,2' }, 2), true);
   assert.equal(isUserAllowed({ TELEGRAM_ALLOWED_USER_IDS: '1,2' }, 3), false);
 });
@@ -308,4 +309,45 @@ test('ویس بزرگ‌تر از سقف بات دانلود نمی‌شود و 
     assert.equal(calls.filter(c => c.url.endsWith('/getFile')).length, 0);
     assert.ok(sentTexts(calls)[0].includes('۲۰ مگابایت'));
   } finally { fs.rmSync(mediaDir, { recursive: true, force: true }); }
+});
+
+
+test('اتصال خودکار حساب تلگرام از پنل: بدون .env و ری‌استارت، فقط حساب وصل‌شده خوراک می‌دهد', async () => {
+  const calls = [];
+  const fetchFn = async (url, init) => {
+    if (url.endsWith('/getMe')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, result: { username: 'tarfandyar_test_bot' } }) };
+    }
+    return fakeTelegramFetch(calls)(url, init);
+  };
+  const app = makeApp({ TELEGRAM_ALLOW_ALL: '0' }, fetchFn);
+  const before = await app.handleTelegramUpdate(msg('ترفند قبل از اتصال با Docker'));
+  assert.equal(before.reason, 'pairing_required');
+  assert.equal(app.store.stats().total, 0);
+
+  await new Promise(r => app.server.listen(0, '127.0.0.1', r));
+  try {
+    const base = 'http://127.0.0.1:' + app.server.address().port;
+    const res = await fetch(base + '/api/telegram/pairing', { method: 'POST' });
+    assert.equal(res.status, 200);
+    const pairing = await res.json();
+    assert.match(pairing.pairingUrl, /^https:\/\/t\.me\/tarfandyar_test_bot\?start=pair_[a-f0-9]+$/);
+    const code = pairing.pairingUrl.split('start=')[1];
+
+    const paired = await app.handleTelegramUpdate(msg('/start ' + code));
+    assert.equal(paired.action, 'paired');
+    assert.equal(app.store.getTelegramSettings().ownerId, '42');
+
+    const mine = await app.handleTelegramUpdate(msg('ترفند بعد از اتصال با Docker'));
+    assert.equal(mine.duplicate, false);
+    const stranger = await app.handleTelegramUpdate(msg('ترفند غریبه با Docker', 999));
+    assert.equal(stranger.reason, 'user_not_allowed');
+    const reuse = await app.handleTelegramUpdate(msg('/start ' + code, 999));
+    assert.equal(reuse.action, 'pair_failed');
+    assert.equal(app.store.stats().total, 1);
+
+    const status = await (await fetch(base + '/api/status')).json();
+    assert.equal(status.telegram.paired, true);
+    assert.equal(status.telegram.ownerId, '42');
+  } finally { app.server.close(); }
 });

@@ -47,6 +47,7 @@ function parseTelegramUpdate(update) {
     leadMagnet: isDmForward ? { keyword: '', dmText: text, links } : null,
     durationSeconds: voiceFile && voiceFile.duration ? Number(voiceFile.duration) : null,
     _userId: from.id ? String(from.id) : '',
+    _userName: from.username || [from.first_name, from.last_name].filter(Boolean).join(' '),
     _chatId: msg.chat.id,
     _messageId: msg.message_id,
     _text: text,

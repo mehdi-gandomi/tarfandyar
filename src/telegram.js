@@ -15,10 +15,23 @@ function allowedUserIds(env = process.env) {
   return String(env.TELEGRAM_ALLOWED_USER_IDS || '')
     .split(',').map(s => s.trim()).filter(Boolean);
 }
-function isUserAllowed(env, userId) {
+function pairedOwnerId(store) {
+  try {
+    const t = store && store.getTelegramSettings ? store.getTelegramSettings() : null;
+    return t && t.ownerId ? String(t.ownerId) : '';
+  } catch { return ''; }
+}
+function isUserAllowed(env, userId, store = null) {
   const list = allowedUserIds(env);
-  if (!list.length) return true;
-  return !!userId && list.includes(String(userId));
+  const ownerId = pairedOwnerId(store);
+  if (userId && (list.includes(String(userId)) || (ownerId && ownerId === String(userId)))) return true;
+  if (list.length || ownerId) return false;
+  // حالت باز فقط صریح و برای توسعه/تست؛ پیش‌فرض امن، اتصال از پنل است.
+  return String(env.TELEGRAM_ALLOW_ALL || '') === '1';
+}
+function telegramAccessConfigured(env, store = null) {
+  return allowedUserIds(env).length > 0 || !!pairedOwnerId(store)
+    || String(env.TELEGRAM_ALLOW_ALL || '') === '1';
 }
 
 function sanitize(env, text) {
@@ -242,17 +255,38 @@ function createTelegramHandler({ store, env = process.env, fetchFn = fetch, anal
   return async function handleTelegramUpdate(update) {
     const input = parseTelegramUpdate(update);
     if (!input) return { ok: true, ignored: true, reason: 'no_message' };
-    const { _userId: userId, _chatId: chatId, _messageId: messageId, _text: text, _isMedia: isMedia } = input;
+    const { _userId: userId, _userName: userName, _chatId: chatId, _messageId: messageId, _text: text, _isMedia: isMedia } = input;
     const cmd = parseCommand(text);
 
-    // /id برای همه کار می‌کند تا مهدی شناسه‌اش را برای allowlist پیدا کند.
+    // /id برای همه کار می‌کند؛ اتصال اصلی از پنل و بدون دست‌کاری .env انجام می‌شود.
     if (cmd && cmd.name === 'id') {
+      const connected = isUserAllowed(env, userId, store);
       const r = await reply(chatId,
-        `شناسهٔ عددی تو: ${userId || 'نامشخص'}\nبرای اینکه فقط خودت بتوانی به بات خوراک بدهی، همین عدد را در .env بگذار:\nTELEGRAM_ALLOWED_USER_IDS=${userId || ''}`,
+        `شناسهٔ عددی تو: ${userId || 'نامشخص'}\n${connected
+          ? 'این حساب به ترفند‌یار وصل است و می‌تواند خوراک بدهد.'
+          : 'این حساب هنوز وصل نیست. در پنل ترفند‌یار، تنظیمات ← اتصال تلگرام را بزن و لینک اتصال را باز کن؛ نیازی به ویرایش .env یا ری‌استارت نیست.'}`,
         { replyToMessageId: messageId });
       return { ok: true, action: 'id', reply: r };
     }
-    if (!isUserAllowed(env, userId)) {
+    // اتصال یک‌کلیکه از پنل: لینک t.me/<bot>?start=pair_... یا دستور /pair pair_...
+    const pairCode = cmd && cmd.name === 'start' && /^pair_[a-f0-9]+$/i.test(cmd.arg) ? cmd.arg
+      : cmd && cmd.name === 'pair' ? cmd.arg : '';
+    if (pairCode) {
+      const paired = store && store.pairTelegramOwner
+        ? store.pairTelegramOwner(pairCode, userId, userName) : null;
+      const r = await reply(chatId, paired
+        ? '✅ وصل شدی. از این به بعد فقط همین حساب می‌تواند به ترفند‌یار خوراک بدهد؛ لینک ریل، متن ترفند یا ویس بفرست.'
+        : 'لینک اتصال معتبر نیست یا منقضی شده. از پنل ترفند‌یار یک لینک اتصال تازه بساز.',
+        { replyToMessageId: messageId, withPanelButton: !!paired });
+      return { ok: true, action: paired ? 'paired' : 'pair_failed', reply: r };
+    }
+    if (!isUserAllowed(env, userId, store)) {
+      if (!telegramAccessConfigured(env, store)) {
+        const r = await reply(chatId,
+          'این بات هنوز به حسابی وصل نشده. در پنل ترفند‌یار، تنظیمات ← اتصال تلگرام را بزن و لینک اتصال را باز کن؛ بعد از اتصال، پیام‌هایت ثبت می‌شوند.',
+          { replyToMessageId: messageId });
+        return { ok: true, ignored: true, reason: 'pairing_required', reply: r };
+      }
       return { ok: true, ignored: true, reason: 'user_not_allowed' };
     }
     if (cmd) {
@@ -274,7 +308,7 @@ function createTelegramHandler({ store, env = process.env, fetchFn = fetch, anal
       duration: input._voiceDuration || null, size: input._voiceSize || null,
     };
     const isVoice = VOICE_MEDIA_TYPES.includes(input.mediaType) && !!voice.fileId;
-    delete input._userId; delete input._chatId; delete input._messageId;
+    delete input._userId; delete input._userName; delete input._chatId; delete input._messageId;
     delete input._text; delete input._isMedia;
     delete input._voiceFileId; delete input._voiceMime;
     delete input._voiceDuration; delete input._voiceSize;
@@ -381,7 +415,7 @@ async function runPolling({ env = process.env, fetchFn = fetch, handleUpdate, lo
 }
 
 module.exports = {
-  allowedUserIds, isUserAllowed, telegramApi, sendTelegramMessage, downloadTelegramVoice,
+  allowedUserIds, isUserAllowed, telegramAccessConfigured, pairedOwnerId, telegramApi, sendTelegramMessage, downloadTelegramVoice,
   VOICE_MEDIA_TYPES, TELEGRAM_DOWNLOAD_LIMIT_BYTES,
   confirmationText, helpText, statsText, latestText, searchText, parseCommand,
   createTelegramHandler, getMe, getWebhookInfo, deleteWebhook, setWebhook,

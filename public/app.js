@@ -322,19 +322,77 @@ function renderDrafts() {
   $('#eDelete').onclick = async () => { if (confirm('پیش‌نویس حذف شود؟')) { await api('/api/drafts/' + d.id, { method: 'DELETE' }); activeDraftId = null; await refresh(); } };
 }
 
+let telegramPairingTimer = null;
+function renderTelegramPairing() {
+  const box = $('#telegramPairing');
+  if (!box || !statusInfo) return;
+  const tg = statusInfo.telegram;
+  if (!tg.configured) {
+    box.innerHTML = `<h3>اتصال تلگرام</h3>
+      <p>توکن بات هنوز در <code>.env</code> نیست. توکن را یک بار آنجا بگذار و سرویس را بالا بیاور؛ اتصال حساب تلگرامت بعدش از همین‌جا و بدون ویرایش <code>.env</code> انجام می‌شود.</p>`;
+    return;
+  }
+  if (tg.paired) {
+    box.innerHTML = `<h3>اتصال تلگرام</h3>
+      <p>حساب ${tg.ownerName ? '<b>' + esc(tg.ownerName) + '</b> ' : ''}با شناسهٔ <span dir="ltr">${esc(tg.ownerId)}</span> وصل است. فقط همین حساب می‌تواند به بات خوراک بدهد؛ برای عوض‌کردن حساب، اول اتصال را قطع کن.</p>
+      <div class="row"><button class="btn ghost" id="telegramDisconnect" type="button">قطع اتصال این حساب</button></div>`;
+    $('#telegramDisconnect').onclick = async () => {
+      if (!confirm('اتصال حساب تلگرام قطع شود؟ بعدش تا اتصال دوباره، بات پیام‌ها را ثبت نمی‌کند.')) return;
+      try { await api('/api/telegram/owner', { method: 'DELETE' }); toast('اتصال تلگرام قطع شد'); await refresh(false); }
+      catch (e) { toast(e.message, true); }
+    };
+    return;
+  }
+  box.innerHTML = `<h3>اتصال تلگرام</h3>
+    <p>${tg.allowlistConfigured
+      ? 'شناسهٔ مجاز از <code>.env</code> خوانده می‌شود. اگر خواستی، می‌توانی حساب را از همین‌جا هم وصل کنی تا دیگر به آن عدد وابسته نباشی.'
+      : 'حسابت هنوز وصل نیست. دکمه را بزن، لینک تلگرام باز می‌شود و با زدن Start شناسه‌ات خودکار ثبت می‌شود؛ نه ویرایش <code>.env</code> لازم است، نه ری‌استارت.'}</p>
+    <div class="row"><button class="btn primary" id="telegramConnect" type="button">اتصال حساب تلگرام من</button></div>
+    <p class="hint" id="telegramPairingHint" aria-live="polite"></p>`;
+  $('#telegramConnect').onclick = async (e) => {
+    const btn = e.currentTarget;
+    try {
+      btn.disabled = true;
+      const data = await api('/api/telegram/pairing', { method: 'POST' });
+      const hint = $('#telegramPairingHint');
+      if (data.pairingUrl) {
+        window.open(data.pairingUrl, '_blank', 'noopener');
+        hint.textContent = 'تلگرام باز شد؛ Start را بزن تا اتصال کامل شود. این صفحه خودش وضعیت را چک می‌کند.';
+      } else {
+        hint.textContent = (data.note || '') + ' این دستور را برای بات بفرست: ' + data.pairCommand;
+      }
+      clearInterval(telegramPairingTimer);
+      let tries = 0;
+      telegramPairingTimer = setInterval(async () => {
+        tries++;
+        await refresh(false);
+        if (statusInfo && statusInfo.telegram.paired) {
+          clearInterval(telegramPairingTimer);
+          toast('حساب تلگرام وصل شد');
+        } else if (tries >= 40) clearInterval(telegramPairingTimer);
+      }, 3000);
+    } catch (err) { toast(err.message, true); }
+    finally { btn.disabled = false; }
+  };
+}
+
 function renderSettings() {
   if (!statusInfo) return;
   const s = statusInfo;
   const card = (grad, title, desc, ok, label) => `
     <div class="setting-card"><div class="mini-icon ${grad}"></div><h3>${title}</h3><p>${desc}</p>
     <span class="status-dot ${ok ? 'ok' : ''}">${label}</span></div>`;
+  renderTelegramPairing();
   $('#settingsGrid').innerHTML = [
     card('grad-purple', 'مدل زبانی (LLM)',
       s.llm.configured ? `${s.llm.source === 'panel' ? 'پروفایل فعال پنل' : 'تنظیمات .env'}: ${esc(s.llm.profileName || s.llm.baseUrl)} با مدل ${esc(s.llm.model)}` : 'کلیدی تنظیم نشده؛ تحلیل آفلاین فعال است. از بخش مدیریت LLM یک پروفایل بساز یا کلید را در .env بگذار.',
       s.llm.configured, s.llm.configured ? 'تحلیل LLM فعال' : 'حالت آفلاین'),
     card('grad-blue', 'بات تلگرام',
-      'لینک یا متن را برای بات بفرست تا مستقیم وارد صندوق شود. توکن و secret در .env است.',
-      s.telegram.configured, s.telegram.configured ? 'توکن تنظیم شده' : 'تنظیم نشده'),
+      s.telegram.paired
+        ? `حساب ${esc(s.telegram.ownerName || s.telegram.ownerId)} وصل است؛ لینک یا متن را برای بات بفرست تا مستقیم وارد صندوق شود.`
+        : 'لینک یا متن را برای بات بفرست تا مستقیم وارد صندوق شود. توکن در .env است و اتصال حساب از کارت بالای همین صفحه انجام می‌شود.',
+      s.telegram.configured && (s.telegram.paired || s.telegram.allowlistConfigured),
+      !s.telegram.configured ? 'توکن تنظیم نشده' : s.telegram.paired ? 'حساب وصل است' : s.telegram.allowlistConfigured ? 'شناسه از .env' : 'منتظر اتصال حساب'),
     card('grad-pink', 'پیج جدای اینستاگرام',
       'فقط با API رسمی و اکانت Professional؛ پست/ریل شیرشده با وبهوک می‌رسد.',
       s.instagram.verifyToken, s.instagram.verifyToken ? 'verify token تنظیم شده' : 'تنظیم نشده'),
