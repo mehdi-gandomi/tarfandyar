@@ -276,20 +276,70 @@ function openDrawer(id) {
   if (item.status === 'inbox') api('/api/items/' + item.id, { method: 'PATCH', body: JSON.stringify({ status: 'read' }) }).then(() => refresh(false));
 }
 
+function mdPreview(md) {
+  const lines = String(md || '').split(/\r?\n/);
+  let html = '', inList = false;
+  const inline = s => esc(s)
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  for (const line of lines) {
+    if (/^\s*[-*]\s+/.test(line)) {
+      if (!inList) { html += '<ul>'; inList = true; }
+      html += `<li>${inline(line.replace(/^\s*[-*]\s+/, ''))}</li>`;
+      continue;
+    }
+    if (inList) { html += '</ul>'; inList = false; }
+    if (/^###\s+/.test(line)) html += `<h4>${inline(line.replace(/^###\s+/, ''))}</h4>`;
+    else if (/^##\s+/.test(line)) html += `<h3>${inline(line.replace(/^##\s+/, ''))}</h3>`;
+    else if (/^#\s+/.test(line)) html += `<h2>${inline(line.replace(/^#\s+/, ''))}</h2>`;
+    else if (/^>\s?/.test(line)) html += `<blockquote>${inline(line.replace(/^>\s?/, ''))}</blockquote>`;
+    else if (line.trim()) html += `<p>${inline(line)}</p>`;
+  }
+  if (inList) html += '</ul>';
+  return html;
+}
+function draftStatusLabel(d) {
+  if (d.status === 'published') return 'منتشرشده روی سایت';
+  if (d.status === 'scheduled') return 'زمان‌بندی‌شده' + (d.scheduledAt ? ' · ' + new Date(d.scheduledAt).toLocaleString('fa-IR') : '');
+  return 'پیش‌نویس';
+}
 function renderDrafts() {
   const list = $('#draftList');
-  list.innerHTML = drafts.length ? drafts.map(d => `
+  const unpublished = drafts.filter(d => d.status !== 'published');
+  list.innerHTML = (unpublished.length > 1
+    ? `<div class="draft-tools"><button class="mini-btn" id="scheduleWeekly" type="button">زمان‌بندی هفتگی ${fa(unpublished.length)} پیش‌نویس از فردا</button></div>`
+    : '') + (drafts.length ? drafts.map(d => `
     <div class="draft-item ${d.id === activeDraftId ? 'active' : ''}" data-draft="${d.id}">
       <b>${esc(d.title)}</b>
-      <small>${esc(d.category || '')} · ${d.status === 'published' ? 'منتشرشده' : 'پیش‌نویس'} · ${fa((d.itemIds || []).length)} آیتم</small>
+      <small>${esc(d.category || '')} · ${esc(draftStatusLabel(d))} · ${fa((d.itemIds || []).length)} آیتم</small>
     </div>`).join('')
-    : '<div class="empty"><h3>پیش‌نویسی نیست</h3><p>از صندوق ورودی یک آیتم را به مقاله تبدیل کن.</p></div>';
+    : '<div class="empty"><h3>پیش‌نویسی نیست</h3><p>از صندوق ورودی یک آیتم را به مقاله تبدیل کن.</p></div>');
   list.querySelectorAll('[data-draft]').forEach(el => el.onclick = () => { activeDraftId = el.dataset.draft; renderDrafts(); });
+  const weekly = $('#scheduleWeekly');
+  if (weekly) weekly.onclick = async () => {
+    if (!confirm('پیش‌نویس‌های منتشرنشده از فردا، هفته‌ای یکی، زمان‌بندی شوند؟')) return;
+    try {
+      const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      await api('/api/drafts/schedule-weekly', {
+        method: 'POST',
+        body: JSON.stringify({ draftIds: unpublished.map(d => d.id), startAt: start.toISOString() }),
+      });
+      toast('صف انتشار هفتگی ساخته شد'); await refresh();
+    } catch (e) { toast(e.message, true); }
+  };
   const d = drafts.find(x => x.id === activeDraftId) || drafts[0];
   const ed = $('#draftEditor');
   if (!d) { ed.innerHTML = '<div class="empty"><div class="empty-art"></div><h3>پیش‌نویسی انتخاب نشده</h3><p>از صندوق ورودی روی «تبدیل به مقاله» بزن یا چند آیتم را ترکیب کن.</p></div>'; return; }
   activeDraftId = d.id;
+  const related = items.filter(item => !(d.itemIds || []).includes(item.id)
+    && (item.category === d.category || (item.tags || []).some(t => (d.tags || []).includes(t)))).slice(0, 6);
+  const scheduleValue = d.scheduledAt ? new Date(d.scheduledAt).toISOString().slice(0, 16) : '';
   ed.innerHTML = `
+    <div class="publish-status">
+      <b>${esc(draftStatusLabel(d))}</b>
+      ${d.publishUrl ? `<a href="${esc(d.publishUrl)}" target="_blank" rel="noopener" dir="ltr">${esc(d.publishUrl)}</a>` : ''}
+      ${d.lastPublishError ? `<p class="hint error-text">آخرین خطای انتشار: ${esc(d.lastPublishError)}</p>` : ''}
+    </div>
     <label>عنوان<input id="eTitle" value="${esc(d.title)}"></label>
     <div class="grid2">
       <label>اسلاگ<input id="eSlug" value="${esc(d.slug)}" dir="ltr"></label>
@@ -299,24 +349,138 @@ function renderDrafts() {
     <label>خلاصهٔ مطلب<textarea id="eExcerpt" rows="2">${esc(d.excerpt || '')}</textarea></label>
     <label>توضیح متا (سئو)<textarea id="eMeta" rows="2">${esc(d.metaDescription || '')}</textarea></label>
     <label>متن مقاله (Markdown)<textarea id="eBody" rows="18">${esc(d.bodyMarkdown)}</textarea></label>
+    <details class="editor-details">
+      <summary>نسخهٔ انگلیسی (اختیاری)</summary>
+      <label>English title<input id="eEnTitle" value="${esc(d.enTitle || '')}" dir="ltr"></label>
+      <label>English excerpt<textarea id="eEnExcerpt" rows="2" dir="ltr">${esc(d.enExcerpt || '')}</textarea></label>
+      <label>English body (Markdown)<textarea id="eEnBody" rows="10" dir="ltr">${esc(d.enBodyMarkdown || '')}</textarea></label>
+    </details>
+    <details class="editor-details">
+      <summary>پیش‌نمایش مقاله</summary>
+      <article class="article-preview" id="articlePreview">${mdPreview(d.bodyMarkdown)}</article>
+      ${d.enBodyMarkdown ? `<article class="article-preview" dir="ltr">${mdPreview(d.enBodyMarkdown)}</article>` : ''}
+    </details>
     ${(d.sources || []).length ? `<p class="hint">منابع ذکرشده: ${d.sources.map(esc).join(' | ')}</p>` : ''}
+    ${related.length ? `<div class="related-box"><h4>ترفندهای مرتبط برای مقالهٔ جامع</h4>
+      ${related.map(item => `<div class="related-row"><span>${esc((item.analysis && item.analysis.title) || item.title)}</span><button class="mini-btn" type="button" data-add-related="${item.id}">افزودن</button></div>`).join('')}
+    </div>` : ''}
+    <div class="related-box">
+      <h4>لینک داخلی از مقاله‌های سایت</h4>
+      <button class="mini-btn" type="button" id="loadInternalLinks">پیشنهاد لینک داخلی</button>
+      <div id="internalLinks"></div>
+    </div>
+    <div class="grid2">
+      <label>زمان انتشار<input id="eSchedule" type="datetime-local" value="${scheduleValue}"></label>
+      <label class="check"><input type="checkbox" id="eIncludeEnglish"> بازنویسی AI نسخهٔ انگلیسی هم بسازد</label>
+    </div>
     <div class="row">
-      <button class="btn primary" id="eSave">ذخیرهٔ پیش‌نویس</button>
-      <button class="btn" id="ePublish">${d.status === 'published' ? 'برگردان به پیش‌نویس' : 'علامت انتشار روی سایت شخصی'}</button>
+      <button class="btn" id="eSave">ذخیرهٔ پیش‌نویس</button>
+      <button class="btn" id="eRewrite">بازنویسی AI</button>
+      <button class="btn primary" id="ePublish">${d.status === 'published' ? 'به‌روزرسانی روی mgandomi.ir' : 'انتشار روی mgandomi.ir'}</button>
+      ${d.status === 'published' ? '<button class="btn ghost" id="eUnpublish">برداشتن از سایت</button>' : ''}
+      <button class="btn ghost" id="eScheduleBtn">${d.status === 'scheduled' ? 'لغو زمان‌بندی' : 'زمان‌بندی انتشار'}</button>
+      <button class="btn ghost" id="ePublishStatus">چک وضعیت زنده</button>
       <a class="btn" href="/api/drafts/${d.id}/export.md" download>دانلود Markdown</a>
       <button class="btn danger" id="eDelete">حذف پیش‌نویس</button>
     </div>
-    <p class="hint">قبل از انتشار بازبینی کن و تجربهٔ شخصی‌ات را اضافه کن؛ متن بازنویسی است و منبع ذکر شده.</p>`;
+    <p class="hint">قبل از انتشار بازبینی کن و تجربهٔ شخصی‌ات را اضافه کن؛ متن بازنویسی است و منبع ذکر شده. بعد از انتشار، build خودکار سایت چند دقیقه طول می‌کشد.</p>`;
   const collect = () => ({
     title: $('#eTitle').value, slug: $('#eSlug').value, category: $('#eCategory').value,
     tags: $('#eTags').value.split(/[،,]/).map(s => s.trim()).filter(Boolean),
     excerpt: $('#eExcerpt').value, metaDescription: $('#eMeta').value, bodyMarkdown: $('#eBody').value,
+    enTitle: $('#eEnTitle').value, enExcerpt: $('#eEnExcerpt').value, enBodyMarkdown: $('#eEnBody').value,
   });
-  $('#eSave').onclick = async () => { try { await api('/api/drafts/' + d.id, { method: 'PATCH', body: JSON.stringify(collect()) }); toast('ذخیره شد'); await refresh(); } catch (e) { toast(e.message, true); } };
-  $('#ePublish').onclick = async () => {
+  $('#eBody').addEventListener('input', e => { $('#articlePreview').innerHTML = mdPreview(e.target.value); });
+  ed.querySelectorAll('[data-add-related]').forEach(btn => btn.onclick = async () => {
+    const item = items.find(x => x.id === btn.dataset.addRelated);
+    if (!item) return;
+    const a = item.analysis || {};
+    const section = `\n\n## ${a.title || item.title}\n\n${a.summary || ''}\n${a.practicalTip ? `\n> **نکتهٔ عملی:** ${a.practicalTip}\n` : ''}${item.sourceUrl ? `\n*منبع الهام: ${item.author ? '@' + item.author.replace(/^@/, '') + ' — ' : ''}${item.sourceUrl}*\n` : ''}`;
     try {
-      await api('/api/drafts/' + d.id, { method: 'PATCH', body: JSON.stringify({ ...collect(), status: d.status === 'published' ? 'draft' : 'published' }) });
-      toast(d.status === 'published' ? 'به پیش‌نویس برگشت' : 'منتشرشده علامت خورد'); await refresh();
+      await api('/api/drafts/' + d.id, {
+        method: 'PATCH',
+        body: JSON.stringify({ ...collect(), bodyMarkdown: collect().bodyMarkdown + section, itemIds: [...(d.itemIds || []), item.id] }),
+      });
+      toast('ترفند مرتبط اضافه شد'); await refresh();
+    } catch (e) { toast(e.message, true); }
+  });
+  $('#loadInternalLinks').onclick = async () => {
+    const box = $('#internalLinks');
+    box.innerHTML = '<p class="hint">در حال خواندن مقاله‌های سایت…</p>';
+    try {
+      const data = await api('/api/site-publish/articles');
+      const words = new Set([...(d.tags || []), d.category].filter(Boolean));
+      const scored = data.articles
+        .filter(a => a.slug !== d.slug)
+        .map(a => ({ ...a, score: [...words].filter(w => (a.title + ' ' + a.excerpt).includes(w)).length }))
+        .sort((a, b) => b.score - a.score).slice(0, 6);
+      box.innerHTML = scored.length ? scored.map(a => `
+        <div class="related-row"><span>${esc(a.title)}</span>
+        <button class="mini-btn" type="button" data-internal-link="${esc(a.url)}" data-internal-title="${esc(a.title)}">درج لینک</button></div>`).join('')
+        : '<p class="hint">مقاله‌ای روی سایت پیدا نشد.</p>';
+      box.querySelectorAll('[data-internal-link]').forEach(btn => btn.onclick = () => {
+        const body = $('#eBody');
+        body.value += `\n\nبرای مطالعهٔ بیشتر: [${btn.dataset.internalTitle}](${btn.dataset.internalLink})\n`;
+        $('#articlePreview').innerHTML = mdPreview(body.value);
+        toast('لینک داخلی درج شد؛ ذخیره را بزن');
+      });
+    } catch (e) { box.innerHTML = `<p class="hint error-text">${esc(e.message)}</p>`; }
+  };
+  $('#eSave').onclick = async () => { try { await api('/api/drafts/' + d.id, { method: 'PATCH', body: JSON.stringify(collect()) }); toast('ذخیره شد'); await refresh(); } catch (e) { toast(e.message, true); } };
+  $('#eRewrite').onclick = async (e) => {
+    const btn = e.currentTarget;
+    try {
+      btn.disabled = true; btn.textContent = 'در حال بازنویسی…';
+      await api(`/api/drafts/${d.id}/rewrite`, {
+        method: 'POST',
+        body: JSON.stringify({ draft: collect(), includeEnglish: $('#eIncludeEnglish').checked }),
+      });
+      toast('بازنویسی AI آماده شد'); await refresh();
+    } catch (err) { toast(err.message, true); }
+    finally { btn.disabled = false; btn.textContent = 'بازنویسی AI'; }
+  };
+  $('#ePublish').onclick = async (e) => {
+    const data = collect();
+    const url = `https://mgandomi.ir/fa/blog/${data.slug}/`;
+    if (!confirm(`مقاله «${data.title}» روی سایت منتشر شود؟\n${url}`)) return;
+    const btn = e.currentTarget;
+    try {
+      btn.disabled = true; btn.textContent = 'در حال انتشار…';
+      const r = await api(`/api/drafts/${d.id}/publish`, { method: 'POST', body: JSON.stringify(data) });
+      toast('منتشر شد؛ build سایت چند دقیقه طول می‌کشد: ' + r.url);
+      await refresh();
+    } catch (err) { toast(err.message, true); await refresh(false); }
+    finally { btn.disabled = false; }
+  };
+  const unpublish = $('#eUnpublish');
+  if (unpublish) unpublish.onclick = async () => {
+    if (!confirm('مقاله از mgandomi.ir برداشته شود؟ پیش‌نویس در ترفند‌یار می‌ماند.')) return;
+    try { await api(`/api/drafts/${d.id}/unpublish`, { method: 'POST' }); toast('از سایت برداشته شد'); await refresh(); }
+    catch (e) { toast(e.message, true); }
+  };
+  $('#eScheduleBtn').onclick = async () => {
+    try {
+      if (d.status === 'scheduled') {
+        await api(`/api/drafts/${d.id}/schedule`, { method: 'POST', body: JSON.stringify({ scheduledAt: null }) });
+        toast('زمان‌بندی لغو شد');
+      } else {
+        const value = $('#eSchedule').value;
+        if (!value) { toast('اول تاریخ و ساعت انتشار را انتخاب کن', true); return; }
+        await api(`/api/drafts/${d.id}/schedule`, {
+          method: 'POST',
+          body: JSON.stringify({ draft: collect(), scheduledAt: new Date(value).toISOString() }),
+        });
+        toast('انتشار زمان‌بندی شد');
+      }
+      await refresh();
+    } catch (e) { toast(e.message, true); }
+  };
+  $('#ePublishStatus').onclick = async () => {
+    try {
+      const r = await api(`/api/drafts/${d.id}/publish-status`);
+      toast(r.status.state === 'live' ? 'مقاله زنده است: ' + r.status.url
+        : r.status.state === 'waiting_build' ? 'در ریپو هست؛ build سایت هنوز تمام نشده'
+        : 'مقاله روی سایت نیست');
     } catch (e) { toast(e.message, true); }
   };
   $('#eDelete').onclick = async () => { if (confirm('پیش‌نویس حذف شود؟')) { await api('/api/drafts/' + d.id, { method: 'DELETE' }); activeDraftId = null; await refresh(); } };
@@ -376,6 +540,49 @@ function renderTelegramPairing() {
   };
 }
 
+
+function renderSitePublish() {
+  const box = $('#sitePublishCard');
+  if (!box || !statusInfo || !statusInfo.sitePublish) return;
+  const sp = statusInfo.sitePublish;
+  box.innerHTML = `<h3>انتشار روی mgandomi.ir</h3>
+    <p>مقاله‌های استودیوی بلاگ مستقیم در ریپوی سایت کامیت می‌شوند و build خودکار سایت آن‌ها را منتشر می‌کند. توکن محدود GitHub فقط همین‌جا وارد می‌شود، رمزگذاری‌شده می‌ماند و به مرورگر برگردانده نمی‌شود.</p>
+    <div class="grid2">
+      <label>مالک ریپو<input id="spOwner" value="${esc(sp.owner)}" dir="ltr"></label>
+      <label>نام ریپو<input id="spRepo" value="${esc(sp.repo)}" dir="ltr"></label>
+      <label>برنچ<input id="spBranch" value="${esc(sp.branch)}" dir="ltr"></label>
+      <label>دامنه<input id="spDomain" value="${esc(sp.domain)}" dir="ltr"></label>
+    </div>
+    <label>توکن محدود GitHub<input id="spToken" type="password" dir="ltr" autocomplete="new-password"
+      placeholder="${sp.hasToken ? 'توکن ذخیره شده؛ خالی یعنی همان بماند' : 'Fine-grained token با دسترسی Contents: Read and write فقط روی ریپوی سایت'}"></label>
+    ${sp.hasToken ? '<label class="check"><input type="checkbox" id="spClearToken"> توکن ذخیره‌شده حذف شود</label>' : ''}
+    <p class="hint" id="spResult" aria-live="polite">${sp.lastTest ? esc(sp.lastTest.message) : ''}</p>
+    <div class="row">
+      <button class="btn primary" id="spSave" type="button">ذخیرهٔ تنظیمات انتشار</button>
+      <button class="btn ghost" id="spTest" type="button">تست اتصال به ریپوی سایت</button>
+    </div>`;
+  const collect = () => ({
+    owner: $('#spOwner').value, repo: $('#spRepo').value, branch: $('#spBranch').value,
+    domain: $('#spDomain').value, token: $('#spToken').value,
+    clearToken: !!($('#spClearToken') && $('#spClearToken').checked),
+  });
+  $('#spSave').onclick = async () => {
+    try {
+      await api('/api/site-publish/settings', { method: 'PUT', body: JSON.stringify(collect()) });
+      toast('تنظیمات انتشار ذخیره شد'); await refresh(false);
+    } catch (e) { toast(e.message, true); }
+  };
+  $('#spTest').onclick = async () => {
+    try {
+      await api('/api/site-publish/settings', { method: 'PUT', body: JSON.stringify(collect()) });
+      const r = await api('/api/site-publish/test', { method: 'POST' });
+      $('#spResult').textContent = r.result.message;
+      toast(r.result.message, !r.result.ok);
+      await refresh(false);
+    } catch (e) { toast(e.message, true); }
+  };
+}
+
 function renderSettings() {
   if (!statusInfo) return;
   const s = statusInfo;
@@ -383,6 +590,7 @@ function renderSettings() {
     <div class="setting-card"><div class="mini-icon ${grad}"></div><h3>${title}</h3><p>${desc}</p>
     <span class="status-dot ${ok ? 'ok' : ''}">${label}</span></div>`;
   renderTelegramPairing();
+  renderSitePublish();
   $('#settingsGrid').innerHTML = [
     card('grad-purple', 'مدل زبانی (LLM)',
       s.llm.configured ? `${s.llm.source === 'panel' ? 'پروفایل فعال پنل' : 'تنظیمات .env'}: ${esc(s.llm.profileName || s.llm.baseUrl)} با مدل ${esc(s.llm.model)}` : 'کلیدی تنظیم نشده؛ تحلیل آفلاین فعال است. از بخش مدیریت LLM یک پروفایل بساز یا کلید را در .env بگذار.',

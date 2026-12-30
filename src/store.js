@@ -4,6 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { seedItems } = require('./seed');
 const { normalizeProfileInput, encryptApiKey } = require('./llm-profiles');
+const { normalizeSitePublishSettings } = require('./site-publish');
 
 function id(prefix) { return prefix + '_' + crypto.randomBytes(6).toString('hex'); }
 function now() { return new Date().toISOString(); }
@@ -69,6 +70,7 @@ function normalizeData(parsed) {
       llmProfiles: Array.isArray(settings.llmProfiles) ? settings.llmProfiles : [],
       activeLlmProfileId: settings.activeLlmProfileId || null,
       telegram: normalizeTelegramSettings(settings.telegram),
+      sitePublish: normalizeSitePublishSettings(settings.sitePublish),
     },
   };
 }
@@ -76,7 +78,7 @@ function normalizeData(parsed) {
 class Store {
   constructor(file, opts = {}) {
     this.file = file;
-    this.data = { items: [], drafts: [], settings: { llmProfiles: [], activeLlmProfileId: null, telegram: normalizeTelegramSettings() } };
+    this.data = { items: [], drafts: [], settings: { llmProfiles: [], activeLlmProfileId: null, telegram: normalizeTelegramSettings(), sitePublish: normalizeSitePublishSettings() } };
     this.llmSecret = opts.llmSecret || '';
     this._mtimeMs = 0;
     this.load(opts.seed !== false);
@@ -225,6 +227,30 @@ class Store {
     return true;
   }
 
+  getSitePublishSettings() {
+    this.reloadIfChanged();
+    return { ...this.data.settings.sitePublish };
+  }
+  saveSitePublishSettings(input = {}) {
+    this.reloadIfChanged();
+    const current = this.data.settings.sitePublish;
+    const next = normalizeSitePublishSettings({ ...current, ...input, tokenCipher: current.tokenCipher });
+    if (input.clearToken) next.tokenCipher = null;
+    const token = typeof input.token === 'string' ? input.token.trim() : '';
+    if (token) next.tokenCipher = encryptApiKey(token, this.llmSecret);
+    this.data.settings.sitePublish = next;
+    this.save();
+    return next;
+  }
+  recordSitePublishTest(result) {
+    this.reloadIfChanged();
+    this.data.settings.sitePublish.lastTest = {
+      ok: !!result.ok, at: now(), message: String(result.message || '').slice(0, 300),
+    };
+    this.save();
+    return this.data.settings.sitePublish.lastTest;
+  }
+
   createItem(input) {
     this.reloadIfChanged();
     const item = {
@@ -326,6 +352,14 @@ class Store {
       }
       return acc;
     }, { promptTokens: 0, completionTokens: 0, estimatedCostUsd: 0, llmCalls: 0 });
+    for (const d of this.data.drafts) {
+      if (d.rewriteUsage) {
+        usage.promptTokens += d.rewriteUsage.promptTokens || 0;
+        usage.completionTokens += d.rewriteUsage.completionTokens || 0;
+        usage.estimatedCostUsd += d.rewriteUsage.estimatedCostUsd || 0;
+        usage.llmCalls += 1;
+      }
+    }
     return {
       total: items.length,
       inbox: byStatus.inbox || 0,
@@ -348,7 +382,7 @@ class Store {
   updateDraft(draftId, patch) {
     this.reloadIfChanged();
     const d = this.getDraft(draftId); if (!d) return null;
-    for (const k of ['title','slug','excerpt','metaDescription','category','tags','bodyMarkdown','status','sources','itemIds'])
+    for (const k of ['title','slug','excerpt','metaDescription','category','tags','bodyMarkdown','status','sources','itemIds','enTitle','enExcerpt','enBodyMarkdown','scheduledAt','publishedAt','publishPath','publishCommitSha','publishUrl','lastPublishError','rewriteUsage'])
       if (k in patch) d[k] = patch[k];
     d.updatedAt = now(); this.save(); return d;
   }

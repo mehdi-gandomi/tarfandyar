@@ -13,6 +13,11 @@ const { parseInstagramWebhook } = require('./webhooks');
 const { allowedSenderIds, isSenderAllowed, replyEnabled, sendInstagramReply } = require('./instagram');
 const { toolStatus, fetchMedia, transcribe } = require('./media');
 const { transcribeConfig, transcribeFile } = require('./transcribe');
+const {
+  publicSitePublishSettings, resolveSitePublishConfig, testSitePublishConnection,
+  publishDraftToSite, unpublishDraftFromSite, draftPublishStatus, listSiteArticles,
+  rewriteDraftWithLlm,
+} = require('./site-publish');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
@@ -56,6 +61,33 @@ function createApp(opts = {}) {
   const analyzeAndSave = createAnalyzeAndSave(store, env, { fetchFn, downloadDir: path.join(path.dirname(dataFile), 'media'), getEnv: () => resolveLlmEnv(store, env) });
   const handleTelegramUpdate = createTelegramHandler({ store, env, fetchFn, analyzeAndSave, logger,
     mediaDir: path.join(path.dirname(dataFile), 'media') });
+
+  let publishingDue = false;
+  async function runDuePublishes(now = new Date()) {
+    if (publishingDue) return { published: 0, skipped: true };
+    publishingDue = true;
+    let published = 0;
+    try {
+      for (const draft of store.listDrafts()) {
+        if (draft.status !== 'scheduled' || !draft.scheduledAt) continue;
+        if (Date.parse(draft.scheduledAt) > now.getTime()) continue;
+        try {
+          await publishDraftToSite({ store, env, fetchFn, draft, date: now });
+          published++;
+        } catch (e) {
+          store.updateDraft(draft.id, { lastPublishError: String(e.message || e) });
+          logger.log(`[site-publish] انتشار زمان‌بندی‌شده ناموفق بود: ${e.message || e}`);
+        }
+      }
+    } finally { publishingDue = false; }
+    return { published };
+  }
+  let publishTimer = null;
+  if (String(env.SITE_PUBLISH_SCHEDULER || '') === '1') {
+    publishTimer = setInterval(() => { runDuePublishes().catch(() => {}); }, 60 * 1000);
+    if (publishTimer.unref) publishTimer.unref();
+    runDuePublishes().catch(() => {});
+  }
 
   function sendJson(res, code, obj) {
     const body = JSON.stringify(obj);
@@ -176,6 +208,7 @@ function createApp(opts = {}) {
               lastSenderId: lastInstagramSenderId || null,
             },
             transcribe: (() => { const c = transcribeConfig(env); return { provider: c.provider, configured: c.configured, model: c.provider === 'tinyasr' ? 'TinyASR ' + (c.language || 'fa') : (c.model || null), language: c.language || null }; })(),
+            sitePublish: publicSitePublishSettings(store, env),
             adminProtected: !!env.ADMIN_TOKEN,
             tools: await toolStatus(env),
           });
@@ -268,6 +301,43 @@ function createApp(opts = {}) {
             return sendJson(res, 200, { ok: true, paired: false });
           }
           return sendJson(res, 404, { ok: false, error: 'مسیر اتصال تلگرام پیدا نشد' });
+        }
+        if (p.startsWith('/api/site-publish/')) {
+          if (!llmSettingsAllowed(req)) {
+            return sendJson(res, 403, { ok: false, error: 'تنظیمات انتشار روی سرور عمومی فقط با ADMIN_TOKEN مجاز است.' });
+          }
+          if (p === '/api/site-publish/settings' && req.method === 'GET') {
+            return sendJson(res, 200, { ok: true, settings: publicSitePublishSettings(store, env) });
+          }
+          if (p === '/api/site-publish/settings' && req.method === 'PUT') {
+            store.saveSitePublishSettings(await readBody(req));
+            return sendJson(res, 200, { ok: true, settings: publicSitePublishSettings(store, env) });
+          }
+          if (p === '/api/site-publish/test' && req.method === 'POST') {
+            const result = await testSitePublishConnection(resolveSitePublishConfig(store, env), fetchFn);
+            store.recordSitePublishTest(result);
+            return sendJson(res, 200, { ok: true, result, settings: publicSitePublishSettings(store, env) });
+          }
+          if (p === '/api/site-publish/articles' && req.method === 'GET') {
+            try {
+              return sendJson(res, 200, { ok: true, articles: await listSiteArticles({ store, env, fetchFn }) });
+            } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+          }
+          return sendJson(res, 404, { ok: false, error: 'مسیر انتشار سایت پیدا نشد' });
+        }
+        if (p === '/api/drafts/schedule-weekly' && req.method === 'POST') {
+          const body = await readBody(req);
+          const start = body.startAt ? new Date(body.startAt) : new Date();
+          if (Number.isNaN(start.getTime())) return sendJson(res, 400, { ok: false, error: 'تاریخ شروع معتبر نیست' });
+          const ids = Array.isArray(body.draftIds) ? body.draftIds : [];
+          const scheduled = [];
+          ids.forEach((id, i) => {
+            const draft = store.getDraft(id);
+            if (!draft || draft.status === 'published') return;
+            const when = new Date(start.getTime() + i * 7 * 24 * 60 * 60 * 1000);
+            scheduled.push(store.updateDraft(id, { status: 'scheduled', scheduledAt: when.toISOString(), lastPublishError: '' }));
+          });
+          return sendJson(res, 200, { ok: true, drafts: scheduled });
         }
         if (p === '/api/stats' && req.method === 'GET') return sendJson(res, 200, { ok: true, stats: store.stats() });
         if (p === '/api/reset' && req.method === 'POST') {
@@ -388,14 +458,63 @@ function createApp(opts = {}) {
           items.forEach(i => store.updateItem(i.id, { publishStatus: 'draft' }));
           return sendJson(res, 201, { ok: true, draft });
         }
-        const draftMatch = p.match(/^\/api\/drafts\/([^/]+)(\/export\.md)?$/);
+        const draftMatch = p.match(/^\/api\/drafts\/([^/]+)(\/(export\.md|publish|unpublish|publish-status|rewrite|schedule))?$/);
         if (draftMatch) {
           const draft = store.getDraft(draftMatch[1]);
           if (!draft) return sendJson(res, 404, { ok: false, error: 'پیش‌نویس پیدا نشد' });
-          if (draftMatch[2] && req.method === 'GET') {
+          if (draftMatch[3] === 'export.md' && req.method === 'GET') {
             res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8',
               'Content-Disposition': `attachment; filename="${draft.slug}.md"` });
             return res.end(draftToMarkdownFile(draft));
+          }
+          if (draftMatch[3] === 'publish' && req.method === 'POST') {
+            try {
+              const body = await readBody(req);
+              const current = Object.keys(body).length ? store.updateDraft(draft.id, body) : draft;
+              const result = await publishDraftToSite({ store, env, fetchFn, draft: current });
+              return sendJson(res, 200, { ok: true, ...result });
+            } catch (e) {
+              store.updateDraft(draft.id, { lastPublishError: String(e.message || e) });
+              return sendJson(res, 400, { ok: false, error: e.message });
+            }
+          }
+          if (draftMatch[3] === 'unpublish' && req.method === 'POST') {
+            try {
+              const result = await unpublishDraftFromSite({ store, env, fetchFn, draft });
+              return sendJson(res, 200, { ok: true, ...result });
+            } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+          }
+          if (draftMatch[3] === 'publish-status' && req.method === 'GET') {
+            try {
+              return sendJson(res, 200, { ok: true, status: await draftPublishStatus({ store, env, fetchFn, draft }) });
+            } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+          }
+          if (draftMatch[3] === 'rewrite' && req.method === 'POST') {
+            try {
+              const body = await readBody(req);
+              const current = body.draft ? store.updateDraft(draft.id, body.draft) : draft;
+              const items = (current.itemIds || []).map(id => store.getItem(id)).filter(Boolean);
+              const rewritten = await rewriteDraftWithLlm({
+                draft: current, items, env: resolveLlmEnv(store, env), fetchFn,
+                includeEnglish: !!body.includeEnglish,
+              });
+              const updated = store.updateDraft(draft.id, rewritten);
+              return sendJson(res, 200, { ok: true, draft: updated });
+            } catch (e) { return sendJson(res, 400, { ok: false, error: e.message }); }
+          }
+          if (draftMatch[3] === 'schedule' && req.method === 'POST') {
+            const body = await readBody(req);
+            if (!body.scheduledAt) {
+              const updated = store.updateDraft(draft.id, { status: 'draft', scheduledAt: null });
+              return sendJson(res, 200, { ok: true, draft: updated });
+            }
+            const when = new Date(body.scheduledAt);
+            if (Number.isNaN(when.getTime())) return sendJson(res, 400, { ok: false, error: 'تاریخ انتشار معتبر نیست' });
+            const current = body.draft ? store.updateDraft(draft.id, body.draft) : draft;
+            const updated = store.updateDraft(current.id, {
+              status: 'scheduled', scheduledAt: when.toISOString(), lastPublishError: '',
+            });
+            return sendJson(res, 200, { ok: true, draft: updated });
           }
           if (req.method === 'PATCH') {
             const body = await readBody(req);
@@ -421,7 +540,7 @@ function createApp(opts = {}) {
     }
   });
 
-  return { server, store, handleTelegramUpdate, analyzeAndSave };
+  return { server, store, handleTelegramUpdate, analyzeAndSave, runDuePublishes };
 }
 
 module.exports = { createApp, loadEnvFile };

@@ -1,0 +1,46 @@
+name: Publish articles
+
+# این فایل باید در ریپوی سایت شخصی، در مسیر .github/workflows/publish-articles.yml قرار بگیرد.
+# با تغییر مقاله‌ها سایت build می‌شود و خروجی docs/ کامیت می‌شود تا GitHub Pages منتشرش کند.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'content/articles/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-articles
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build site
+        env:
+          BROWSER_PATH: /usr/bin/google-chrome
+        run: npm run build
+      - name: Commit generated site
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs
+          if git diff --cached --quiet; then
+            echo "No generated changes."
+            exit 0
+          fi
+          git commit -m "Publish site articles"
+          git push origin HEAD:main
